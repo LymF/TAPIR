@@ -1418,6 +1418,239 @@ def step_size_select(
     return gen_fa, sir_fa
 
 
+SRNA_ASSEMBLERS: tuple[str, ...] = ("velvetopt", "velvet15", "spades", "spades2023")
+
+
+def velvetopt_env() -> dict[str, str]:
+    """Environment fixes needed to run VelvetOptimiser.pl from bioconda.
+
+    The bioconda perl-velvetoptimiser installs ``VelvetOpt/*.pm`` under a
+    ``site_perl/<version>`` directory that the env's perl does not search.
+    The directory holding ``VelvetOpt/`` is prepended to ``PERL5LIB``;
+    ``LC_ALL=C`` avoids locale warnings. Raises ``SystemExit`` when
+    VelvetOptimiser.pl is not on PATH or its modules cannot be found.
+    """
+    exe = shutil.which("VelvetOptimiser.pl")
+    if not exe:
+        log.error(_c(RED, "VelvetOptimiser.pl not found on PATH "
+                          "(activate the sRNA environment)."))
+        sys.exit(1)
+    prefix = Path(exe).parent.parent
+    pm = next(iter(sorted((prefix / "lib" / "perl5").rglob("VelvetOpt/Assembly.pm"))),
+              None)
+    if pm is None:
+        log.error(_c(RED, f"VelvetOpt perl modules (VelvetOpt/Assembly.pm) not "
+                          f"found under {prefix / 'lib' / 'perl5'}."))
+        sys.exit(1)
+    perl5lib = str(pm.parent.parent)
+    old = os.environ.get("PERL5LIB")
+    return {"PERL5LIB": f"{perl5lib}:{old}" if old else perl5lib, "LC_ALL": "C"}
+
+
+def build_assembly_cmds(workdir: Path, threads: int) -> dict[str, list[str]]:
+    """Return the four sRNA assembly commands, keyed by assembler name.
+
+    Each command runs with ``cwd`` = its own directory and refers only to the
+    symlinks ``reads_general.fa`` / ``reads_sirna.fa`` there: VelvetOptimiser's
+    ``-f`` string is split on ``-``, so file arguments must contain neither a
+    hyphen nor a directory part. ``workdir`` is accepted for symmetry and is
+    deliberately not used in any argument.
+
+    ``velvet15`` needs two programs (velveth, then velvetg); it is a single
+    ``["bash", "-c", "velveth ... && velvetg ..."]`` command.
+    """
+    t = str(threads)
+    def spades(reads: str) -> list[str]:
+        # reads are FASTA: --only-assembler skips error correction (needs FASTQ)
+        return ["spades.py", "--only-assembler", "-s", reads,
+                "-k", "13,15,17,19", "-t", t, "-o", "spades"]
+
+    return {
+        "velvetopt": ["VelvetOptimiser.pl", "-s", "13", "-e", "19", "-x", "2",
+                      "-f", "-short -fasta reads_general.fa", "-t", t,
+                      "-p", "vopt", "-d", "final"],
+        "velvet15": ["bash", "-c",
+                     "velveth v15 15 -short -fasta reads_general.fa && "
+                     "velvetg v15 -exp_cov auto -cov_cutoff auto "
+                     "-min_contig_lgth 50"],
+        "spades": spades("reads_general.fa"),
+        "spades2023": spades("reads_sirna.fa"),
+    }
+
+
+def _assembly_contigs_path(name: str, asm_dir: Path) -> Path | None:
+    """Locate the contigs FASTA an assembler wrote (None if absent/empty)."""
+    if name == "velvetopt":
+        cands = [asm_dir / "final" / "contigs.fa"]
+    elif name == "velvet15":
+        cands = [asm_dir / "v15" / "contigs.fa"]
+    else:
+        cands = [asm_dir / "spades" / "scaffolds.fasta",
+                 asm_dir / "spades" / "contigs.fasta"]
+    for c in cands:
+        if c.exists() and c.stat().st_size > 0:
+            return c
+    return None
+
+
+def step_srna_assemblies(
+    general: Path,
+    sirna: Path,
+    out_dir: Path,
+    threads: int,
+    sample: str,
+) -> dict[str, Path]:
+    """Run velvetopt, velvet15, spades and spades2023 concurrently.
+
+    One directory per assembler under ``out_dir``; each holds absolute-path
+    symlinks to the read FASTAs and the assembler's log
+    (``<dir>/<assembler>.log``). Each assembler gets ``max(1, threads // 4)``
+    threads. Returns ``{assembler: contigs_fasta}`` for those that succeeded.
+
+    * empty ``general`` FASTA: warns and returns ``{}`` (caller skips the sample);
+    * empty ``sirna`` FASTA: ``spades2023`` is skipped (not a failure);
+    * some assemblers failed: warning naming the log; the successful results
+      are returned but ``.done_assembly`` is NOT written, so a re-run retries;
+    * all failed: ``SystemExit``.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / ".done_assembly"
+
+    if fasta_is_empty(general):
+        log.warning(f"  [{sample}] no general-size reads: assemblies skipped")
+        return {}
+
+    names = list(SRNA_ASSEMBLERS)
+    if fasta_is_empty(sirna):
+        log.info(f"  [{sample}] no siRNA-size reads: spades2023 skipped")
+        names.remove("spades2023")
+
+    if _checkpoint_exists(done):
+        found = {n: _assembly_contigs_path(n, out_dir / n) for n in names}
+        if all(found.values()):
+            return found  # type: ignore[return-value]
+        log.warning("  assembly checkpoint found but contigs are missing - rerunning")
+
+    per = max(1, threads // 4)
+    cmds = build_assembly_cmds(out_dir, per)
+    env = {**os.environ, **velvetopt_env()} if "velvetopt" in names else None
+    log.info(_c(BOLD + BLUE, "[sRNA assemblies]") +
+             f"  {', '.join(names)} ({per} threads each)")
+
+    procs: dict[str, subprocess.Popen] = {}
+    logs = {}
+    for name in names:
+        d = out_dir / name
+        d.mkdir(exist_ok=True)
+        for link, target in (("reads_general.fa", general), ("reads_sirna.fa", sirna)):
+            lp = d / link
+            if lp.is_symlink() or lp.exists():
+                lp.unlink()
+            lp.symlink_to(Path(target).resolve())
+        logs[name] = open(d / f"{name}.log", "w")
+        procs[name] = subprocess.Popen(
+            cmds[name], cwd=d, env=env,
+            stdout=logs[name], stderr=subprocess.STDOUT,
+        )
+
+    results: dict[str, Path] = {}
+    failed = 0
+    for name, proc in procs.items():
+        rc = proc.wait()
+        logs[name].close()
+        contigs = _assembly_contigs_path(name, out_dir / name) if rc == 0 else None
+        if contigs is None:
+            failed += 1
+            log.warning(_c(YELLOW, f"  {name} FAILED (exit {rc}"
+                           f"{'' if rc else ', no contigs written'}); "
+                           f"see {out_dir / name / (name + '.log')}"))
+        else:
+            results[name] = contigs
+            log.info(f"  {name}: {_count_sequences(contigs):,} contigs")
+
+    if not results:
+        log.error(_c(RED, f"[{sample}] all sRNA assemblies failed - see the "
+                          f"logs under {out_dir}"))
+        sys.exit(1)
+    if failed:
+        log.warning(f"  {failed} assembly(ies) failed: step will rerun next time")
+    else:
+        _mark_done(done)
+    return results
+
+
+def step_srna_merge(
+    contigs: dict[str, Path],
+    out_dir: Path,
+    threads: int,
+    sample: str,
+    min_len: int = 200,
+    identity: float = 0.95,
+    cov: float = 0.9,
+) -> Path:
+    """Pool sRNA assembly contigs and remove redundancy with MMseqs2.
+
+    Headers become ``{sample}|{assembler}__{id}``; contigs shorter than
+    ``min_len`` are dropped; ``mmseqs easy-cluster`` (``--cov-mode 1
+    --cluster-mode 2``) keeps one representative per cluster. Returns
+    ``out_dir/<sample>_contigs.fasta``, empty (with a warning, mmseqs not
+    run) when nothing passes the filter. Checkpoint: ``.done_merge``.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / ".done_merge"
+    final = out_dir / f"{sample}_contigs.fasta"
+    if _checkpoint_exists(done):
+        return final
+
+    combined = out_dir / f"{sample}_pooled_raw.fa"
+    with open(combined, "w") as fout:
+        for assembler, fasta in contigs.items():
+            if fasta_is_empty(fasta):
+                log.warning(f"  no contigs from {assembler}")
+                continue
+            with open(fasta) as fin:
+                for line in fin:
+                    if line.startswith(">"):
+                        seq_id = line[1:].split()[0]
+                        fout.write(f">{sample}|{assembler}__{seq_id}\n")
+                    else:
+                        fout.write(line)
+
+    filtered = out_dir / f"{sample}_pooled_min{min_len}.fa"
+    n_kept = _filter_by_length(combined, filtered, min_len)
+    combined.unlink(missing_ok=True)
+    log.info(f"  sRNA contigs >= {min_len} nt: {n_kept:,}")
+    if n_kept == 0:
+        log.warning(f"  [{sample}] no contig >= {min_len} nt from any assembler - "
+                    "writing an empty FASTA")
+        final.write_text("")
+        _mark_done(done)
+        return final
+
+    mm_dir = out_dir / "mm"
+    shutil.rmtree(mm_dir, ignore_errors=True)
+    mm_dir.mkdir()
+    prefix = mm_dir / "clu"
+    _run([
+        "mmseqs", "easy-cluster", filtered, prefix, mm_dir / "tmp",
+        "--min-seq-id", identity,
+        "-c", cov,
+        "--cov-mode", "1",
+        "--cluster-mode", "2",
+        "--threads", threads,
+    ], step="MMseqs2 easy-cluster (sRNA contigs)")
+
+    rep = Path(f"{prefix}_rep_seq.fasta")
+    if not rep.exists():
+        log.error(f"MMseqs2 representative sequence file not found: {rep}")
+        sys.exit(1)
+    shutil.copy(rep, final)
+    log.info(f"  after MMseqs2: {_count_sequences(final):,} contigs "
+             f"(from {n_kept:,})")
+    _mark_done(done)
+    return final
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # ARGUMENT PARSER
 # ══════════════════════════════════════════════════════════════════════════════
