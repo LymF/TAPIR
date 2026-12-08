@@ -203,7 +203,14 @@ def _run(
     SystemExit
         If the subprocess returns a non-zero exit code.
     """
-    cmd_display = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+    if isinstance(cmd, str):
+        cmd_display = cmd
+    else:
+        shown = [str(c) for c in cmd]
+        for i, tok in enumerate(shown[:-1]):
+            if tok == "--api-key":
+                shown[i + 1] = "***"  # keep secrets out of logs; argv is untouched
+        cmd_display = " ".join(shown)
     log.info(_c(BOLD + BLUE, f"[{step}]") + f"  {cmd_display}")
     log.debug(f"  cwd={cwd}  shell={shell}")
 

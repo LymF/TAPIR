@@ -162,6 +162,43 @@ def test_collect_outputs(tmp_path, capsys):
         assert (dest / f"all_samples_viralquest.{ext}").exists()
 
 
+def _step(tmp_path, monkeypatch, opts):
+    contigs = tmp_path / "all.fasta"
+    contigs.write_text(">a\nACGT\n")
+    monkeypatch.setattr(tapir, "_run", lambda *a, **k: None)
+    tapir.step_viralquest(contigs, tmp_path / "vq", 2, opts, V31)
+
+
+def test_warns_when_no_blastn_and_no_email(tmp_path, monkeypatch, caplog):
+    with caplog.at_level("WARNING", logger="tapir"):
+        _step(tmp_path, monkeypatch, VQOptions())
+    assert "without BLASTn" in caplog.text
+
+
+@pytest.mark.parametrize("opts", [VQOptions(email="a@b.c"), VQOptions(blastn_local=Path("/db/nt"))])
+def test_no_blastn_warning_when_configured(tmp_path, monkeypatch, caplog, opts):
+    with caplog.at_level("WARNING", logger="tapir"):
+        _step(tmp_path, monkeypatch, opts)
+    assert "without BLASTn" not in caplog.text
+
+
+def test_run_redacts_api_key_in_log_only(monkeypatch, caplog):
+    seen = {}
+
+    def fake(cmd, **kw):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    cmd = ["viralquest", "--api-key", "SECRET123", "-cpu", "2"]
+    with caplog.at_level("DEBUG", logger="tapir"):
+        tapir._run(cmd, step="ViralQuest")
+    assert "SECRET123" not in caplog.text
+    assert "--api-key ***" in caplog.text
+    assert "SECRET123" in seen["cmd"]
+    assert cmd[2] == "SECRET123"
+
+
 def test_collect_outputs_missing_warns(tmp_path, caplog):
     vq = tmp_path / "vq"
     vq.mkdir()
