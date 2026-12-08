@@ -206,3 +206,167 @@ def test_run_srna_skip_host_and_bacteria(monkeypatch, tmp_path):
     assert [c for c in calls if c[0] == "fastp"][0][2] is None
     assert [c for c in calls if c[0] == "tools"][0][1] == tuple(
         tapir.required_tools("srna", True, "viralquest"))
+
+
+# ── review fixes: error isolation, dispatcher, skip paths ───────────────────
+
+import logging  # noqa: E402
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines: list[str] = []
+
+    def emit(self, record):
+        self.lines.append(f"{record.levelname} {record.getMessage()}")
+
+
+@pytest.fixture
+def logs(monkeypatch):
+    h = _ListHandler()
+    lg = logging.getLogger("tapir.test")
+    lg.handlers = [h]
+    lg.setLevel(logging.DEBUG)
+    lg.propagate = False
+    monkeypatch.setattr(tapir, "_setup_logging", lambda p: lg)
+    return h.lines
+
+
+def test_run_srna_isolates_failing_sample(monkeypatch, tmp_path, logs):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+
+    def boom(general, sirna, out_dir, threads, sample):
+        calls.append(("assembly", sample))
+        if sample == "A":
+            raise SystemExit("boom")
+        return {"spades": out_dir / "c.fa"}
+
+    def asm_ok(general, sirna, out_dir, threads, sample):
+        return boom(general, sirna, out_dir, threads, sample)
+
+    def merge(contigs, out_dir, threads, sample, min_len, identity, cov):
+        calls.append(("merge", sample))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p = out_dir / f"{sample}_contigs.fasta"
+        p.write_text(">c\nACGT\n")
+        return p
+
+    monkeypatch.setattr(tapir, "step_srna_assemblies", asm_ok)
+    monkeypatch.setattr(tapir, "step_srna_merge", merge)
+    with pytest.raises(SystemExit) as exc:
+        tapir.run_srna(_args(tmp_path, indir))
+    assert exc.value.code == 1
+    b = [c[0] for c in calls if len(c) > 1 and c[1] == "B"]
+    assert b == ["fastp", "host", "bacteria", "size", "assembly", "merge", "viralquest"]
+    assert any(l.startswith("ERROR") and "A" in l and "boom" in l for l in logs)
+    assert any("Failed samples: A" in l for l in logs)
+
+
+def test_run_srna_no_failures_returns_normally(monkeypatch, tmp_path, logs):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    assert tapir.run_srna(_args(tmp_path, indir)) is None
+
+
+def _main_routes(monkeypatch, argv):
+    routed = []
+    monkeypatch.setattr(tapir, "_banner", lambda: None)
+    monkeypatch.setattr(tapir, "run_rna", lambda a: routed.append("rna"))
+    monkeypatch.setattr(tapir, "run_srna", lambda a: routed.append("srna"))
+    monkeypatch.setattr(sys, "argv", ["tapir", *argv])
+    tapir.main()
+    return routed
+
+
+def test_main_dispatches_srna(monkeypatch):
+    r = _main_routes(monkeypatch, ["-i", "in", "-o", "out", "--host-genome", "h.fa",
+                                   "--mode", "srna", "--adapter", "X"])
+    assert r == ["srna"]
+
+
+def test_main_dispatches_rna_by_default(monkeypatch):
+    r = _main_routes(monkeypatch, ["-i", "in", "-o", "out", "--host-genome", "h.fa"])
+    assert r == ["rna"]
+
+
+def test_run_srna_skip_viralquest_calls_no_vq(monkeypatch, tmp_path):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    tapir.run_srna(_args(tmp_path, indir, "--skip-steps", "viralquest"))
+    assert not [c for c in calls if c[0] in ("version", "viralquest", "report")]
+    tools = [c for c in calls if c[0] == "tools"][0][1]
+    assert "viralquest" not in tools
+    assert tools == tuple(tapir.required_tools("srna", False, "viralquest"))
+
+
+def test_run_srna_empty_merge_skips_viralquest(monkeypatch, tmp_path, logs):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+
+    def merge(contigs, out_dir, threads, sample, min_len, identity, cov):
+        calls.append(("merge", sample))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p = out_dir / f"{sample}_contigs.fasta"
+        p.write_text("" if sample == "A" else ">c\nACGT\n")
+        return p
+
+    monkeypatch.setattr(tapir, "step_srna_merge", merge)
+    tapir.run_srna(_args(tmp_path, indir))
+    assert [c[1] for c in calls if c[0] == "viralquest"] == ["B"]
+    assert any(l.startswith("WARNING") and "A" in l and "Skipping" in l for l in logs)
+
+
+def test_run_srna_skipped_steps_read_from_disk(monkeypatch, tmp_path):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    out = tmp_path / "out"
+    (indir / "B.fastq.gz").unlink()
+    clean = out / "A" / "s01_fastp" / "A.clean.fa"
+    asm = out / "A" / "s04_assembly" / "spades" / "spades" / "scaffolds.fasta"
+    merged = out / "A" / "s05_merge" / "A_contigs.fasta"
+    for p in (clean, asm, merged):
+        p.parent.mkdir(parents=True)
+        p.write_text(">x\nACGT\n")
+    seen = {}
+    monkeypatch.setattr(tapir, "step_size_select",
+                        lambda reads, od, s, g, si, t: seen.setdefault("size", reads)
+                        and (clean, clean))
+    monkeypatch.setattr(tapir, "step_viralquest",
+                        lambda c, od, t, o, v: seen.setdefault("vq", c))
+    tapir.run_srna(_args(tmp_path, indir, "--skip-host-removal",
+                         "--skip-steps", "fastp", "bacteria", "assembly", "merge"))
+    names = [c[0] for c in calls]
+    assert "fastp" not in names and "assembly" not in names and "merge" not in names
+    assert seen["size"] == clean
+    assert seen["vq"] == merged
+
+
+def test_adapter_and_no_adapter_trim_together_error(capsys):
+    with pytest.raises(SystemExit):
+        tapir.validate_args(parse("--mode", "srna", "--adapter", "X", "--no-adapter-trim"))
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
+def test_run_srna_bacteria_step_runs_per_sample_with_prefix(monkeypatch, tmp_path):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    seen = []
+    orig = tapir.step_remove_reference_srna
+
+    def host(reads_fa, index, out_dir, threads, sample, label):
+        if label == "bacteria":
+            seen.append((sample, index))
+        return orig(reads_fa, index, out_dir, threads, sample, label)
+
+    monkeypatch.setattr(tapir, "step_remove_reference_srna", host)
+    tapir.run_srna(_args(tmp_path, indir))
+    assert seen == [("A", Path("/idx/bact")), ("B", Path("/idx/bact"))]
+
+
+def test_run_srna_bacteria_skipped_by_skip_steps(monkeypatch, tmp_path):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    tapir.run_srna(_args(tmp_path, indir, "--skip-steps", "bacteria"))
+    assert not [c for c in calls if c[0] == "bacteria"]
+
+
+@pytest.mark.parametrize("dirname", [".out", "_x", "-x", "x" * 100, "ok.name"])
+def test_report_name_valid(tmp_path, dirname):
+    import re
+    n = tapir._report_name(tmp_path / dirname)
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", n), n

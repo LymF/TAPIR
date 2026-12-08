@@ -2321,6 +2321,12 @@ def _srna_has_data(fa: Path, sample: str, what: str) -> bool:
     return True
 
 
+def _report_name(output_dir: Path) -> str:
+    """Dataset name for ``viralquest-report -n`` (1-64 chars, alnum first)."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.resolve().name)
+    return name.lstrip("._-")[:64] or "tapir"
+
+
 def run_srna(args: argparse.Namespace) -> None:
     """Run the small-RNA pipeline on every single-end FASTQ in the input dir.
 
@@ -2328,6 +2334,13 @@ def run_srna(args: argparse.Namespace) -> None:
     four assemblies -> MMseqs2 merge -> ViralQuest.  A sample that runs out of
     reads or contigs is skipped with a warning.  With two or more ViralQuest
     results, ``viralquest-report`` builds a consolidated report.
+
+    Error isolation: tool, version, index and argument errors before the
+    sample loop abort immediately.  Inside the loop, an exception or
+    ``SystemExit`` from any step (assemblers all failing, a bowtie or
+    ViralQuest call exiting non-zero) is logged with the sample name and the
+    loop continues.  After the report step the skipped and failed samples are
+    summarised, and the run exits with status 1 if any sample failed.
     """
     log_path, final_results_dir = _init_run(args)
 
@@ -2348,7 +2361,8 @@ def run_srna(args: argparse.Namespace) -> None:
     log.info(f"  Samples detected : {len(samples)}")
     vq_root = final_results_dir / "viralquest"
 
-    for sample, reads in samples:
+    def process(sample: str, reads: Path) -> bool:
+        """Run one sample; True if it reached the end, False if skipped."""
         s_out = args.output_dir / sample
         log.info("")
         log.info(_c(BOLD + MAGENTA, f"{'━'*58}"))
@@ -2363,13 +2377,13 @@ def run_srna(args: argparse.Namespace) -> None:
             cur = s_out / "s01_fastp" / f"{sample}.clean.fa"
             log.info(">>  fastp skipped by user")
         if not _srna_has_data(cur, sample, "fastp"):
-            continue
+            return False
 
         if use_host:
             cur = step_remove_reference_srna(
                 cur, host_idx, s_out / "s02_host", args.threads, sample, "host")
             if not _srna_has_data(cur, sample, "host removal"):
-                continue
+                return False
         else:
             log.info(">>  Host removal skipped")
         if use_bact:
@@ -2377,14 +2391,14 @@ def run_srna(args: argparse.Namespace) -> None:
                 cur, Path(args.bacteria_index), s_out / "s02b_bacteria",
                 args.threads, sample, "bacteria")
             if not _srna_has_data(cur, sample, "bacteria removal"):
-                continue
+                return False
 
         general, sirna = step_size_select(
             cur, s_out / "s03_size", sample,
             (args.srna_min, args.srna_max), (args.si_min, args.si_max),
             args.threads)
         if not _srna_has_data(general, sample, "size selection"):
-            continue
+            return False
 
         asm_dir = s_out / "s04_assembly"
         if "assembly" not in args.skip_steps:
@@ -2397,7 +2411,7 @@ def run_srna(args: argparse.Namespace) -> None:
         if not contigs:
             log.warning(f"  [SKIP]  {sample}: no assemblies available. "
                         "Skipping this sample.")
-            continue
+            return False
 
         merge_dir = s_out / "s05_merge"
         if "merge" not in args.skip_steps:
@@ -2408,7 +2422,7 @@ def run_srna(args: argparse.Namespace) -> None:
             merged = merge_dir / f"{sample}_contigs.fasta"
             log.info(">>  Merge skipped by user")
         if not _srna_has_data(merged, sample, "assembly merge"):
-            continue
+            return False
 
         if run_vq:
             step_viralquest(
@@ -2416,14 +2430,24 @@ def run_srna(args: argparse.Namespace) -> None:
         else:
             log.info(">>  ViralQuest skipped by user")
         log.info(_c(GREEN + BOLD, f"  [OK]  {sample} - per-sample steps complete"))
+        return True
+
+    skipped: list[str] = []
+    failed: list[str] = []
+    for sample, reads in samples:
+        try:
+            if not process(sample, reads):
+                skipped.append(sample)
+        except (SystemExit, Exception) as exc:  # one bad library must not stop the batch
+            log.error(_c(RED, f"  [FAILED]  {sample}: {exc}"))
+            failed.append(sample)
 
     # Consolidated report over every ViralQuest result directory on disk
     n_vq = len(list(vq_root.glob("*/*_viralquest.json"))) if vq_root.is_dir() else 0
     if "report" in args.skip_steps:
         log.info(">>  viralquest-report skipped by user")
     elif n_vq >= 2:
-        name = re.sub(r"[^A-Za-z0-9._-]", "_",
-                      args.output_dir.resolve().name)[:64] or "tapir"
+        name = _report_name(args.output_dir)
         step_viralquest_report(
             vq_root, final_results_dir / "viralquest_report", name,
             vq_opts, args.threads)
@@ -2437,6 +2461,11 @@ def run_srna(args: argparse.Namespace) -> None:
     log.info(_c(BOLD + CYAN, "═" * 58))
     log.info(f"  Full log      : {log_path}")
     log.info(f"  Final results : {final_results_dir}")
+    if skipped:
+        log.warning(f"  Skipped (no data left): {', '.join(skipped)}")
+    if failed:
+        log.error(_c(RED, f"  Failed samples: {', '.join(failed)}"))
+        sys.exit(1)
 
 
 def main() -> None:
