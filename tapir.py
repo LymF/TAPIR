@@ -2434,26 +2434,45 @@ def run_srna(args: argparse.Namespace) -> None:
 
     skipped: list[str] = []
     failed: list[str] = []
+    succeeded: list[str] = []
     for sample, reads in samples:
         try:
-            if not process(sample, reads):
+            if process(sample, reads):
+                succeeded.append(sample)
+            else:
                 skipped.append(sample)
         except (SystemExit, Exception) as exc:  # one bad library must not stop the batch
             log.error(_c(RED, f"  [FAILED]  {sample}: {exc}"))
             failed.append(sample)
 
-    # Consolidated report over every ViralQuest result directory on disk
-    n_vq = len(list(vq_root.glob("*/*_viralquest.json"))) if vq_root.is_dir() else 0
+    # Summary first, so it is never lost if the report step exits
+    if skipped:
+        log.warning(f"  Skipped (no data left): {', '.join(skipped)}")
+    if failed:
+        log.error(_c(RED, f"  Failed samples: {', '.join(failed)}"))
+
+    # Consolidated report over the samples that succeeded in this run (those
+    # with a ViralQuest JSON, including ones resumed from a checkpoint).  They
+    # are symlinked into a staging dir so failed or stale directories in
+    # ``vq_root`` are never ingested and nothing in ``vq_root`` is deleted.
+    good = [s for s in succeeded
+            if (vq_root / s).is_dir() and any((vq_root / s).glob("*_viralquest.json"))]
     if "report" in args.skip_steps:
         log.info(">>  viralquest-report skipped by user")
-    elif n_vq >= 2:
-        name = _report_name(args.output_dir)
+    elif len(good) >= 2:
+        stage = final_results_dir / "viralquest_report_input"
+        stage.mkdir(parents=True, exist_ok=True)
+        for old in stage.iterdir():
+            if old.is_symlink():
+                old.unlink()
+        for s in good:
+            (stage / s).symlink_to((vq_root / s).resolve())
         step_viralquest_report(
-            vq_root, final_results_dir / "viralquest_report", name,
-            vq_opts, args.threads)
+            stage, final_results_dir / "viralquest_report",
+            _report_name(args.output_dir), vq_opts, args.threads)
     else:
-        log.info(f"  {n_vq} ViralQuest result(s): the consolidated report "
-                 "needs at least 2")
+        log.info(f"  {len(good)} successful ViralQuest result(s): the "
+                 "consolidated report needs at least 2")
 
     log.info("")
     log.info(_c(BOLD + CYAN, "═" * 58))
@@ -2461,10 +2480,7 @@ def run_srna(args: argparse.Namespace) -> None:
     log.info(_c(BOLD + CYAN, "═" * 58))
     log.info(f"  Full log      : {log_path}")
     log.info(f"  Final results : {final_results_dir}")
-    if skipped:
-        log.warning(f"  Skipped (no data left): {', '.join(skipped)}")
     if failed:
-        log.error(_c(RED, f"  Failed samples: {', '.join(failed)}"))
         sys.exit(1)
 
 

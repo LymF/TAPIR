@@ -181,7 +181,7 @@ def test_run_srna_order_and_report_once(monkeypatch, tmp_path):
     assert [c for c in calls if c[0] == "merge"][0][2] == 200
     assert [c[1] for c in calls if c[0] == "viralquest"] == ["A", "B"]
     rep = [c for c in calls if c[0] == "report"]
-    assert len(rep) == 1 and rep[0][1] == "viralquest"
+    assert len(rep) == 1 and rep[0][1] == "viralquest_report_input"
     assert (tmp_path / "out" / "final_results" / "viralquest" / "A").is_dir()
     assert (tmp_path / "out" / "A" / "s05_merge").is_dir()
 
@@ -259,7 +259,7 @@ def test_run_srna_isolates_failing_sample(monkeypatch, tmp_path, logs):
     assert exc.value.code == 1
     b = [c[0] for c in calls if len(c) > 1 and c[1] == "B"]
     assert b == ["fastp", "host", "bacteria", "size", "assembly", "merge", "viralquest"]
-    assert any(l.startswith("ERROR") and "A" in l and "boom" in l for l in logs)
+    assert any(l.startswith("ERROR") and "[FAILED]" in l and "A: boom" in l for l in logs)
     assert any("Failed samples: A" in l for l in logs)
 
 
@@ -311,7 +311,7 @@ def test_run_srna_empty_merge_skips_viralquest(monkeypatch, tmp_path, logs):
     monkeypatch.setattr(tapir, "step_srna_merge", merge)
     tapir.run_srna(_args(tmp_path, indir))
     assert [c[1] for c in calls if c[0] == "viralquest"] == ["B"]
-    assert any(l.startswith("WARNING") and "A" in l and "Skipping" in l for l in logs)
+    assert any(l.startswith("WARNING") and "[SKIP]  A: nothing left after assembly merge" in l for l in logs)
 
 
 def test_run_srna_skipped_steps_read_from_disk(monkeypatch, tmp_path):
@@ -370,3 +370,83 @@ def test_report_name_valid(tmp_path, dirname):
     import re
     n = tapir._report_name(tmp_path / dirname)
     assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", n), n
+
+
+# ── report staging: only samples that succeeded in this run ────────────────
+
+def _stage_setup(monkeypatch, tmp_path, samples, fail=(), partial_json=()):
+    indir, calls = _setup_run(monkeypatch, tmp_path)
+    for f in indir.iterdir():
+        f.unlink()
+    for s in samples:
+        (indir / f"{s}.fastq.gz").write_text("x")
+
+    def vq(contigs, out_dir, threads, opts, version):
+        calls.append(("viralquest", out_dir.name))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sample = out_dir.name
+        if sample in fail:
+            if sample in partial_json:
+                (out_dir / f"{sample}_contigs_viralquest.json").write_text("{}")
+            raise SystemExit("vq died")
+        (out_dir / f"{sample}_contigs_viralquest.json").write_text("{}")
+        return out_dir / "x.fa"
+
+    staged = []
+
+    def report(i, o, n, opts, t):
+        staged.append(sorted((p.name, p.is_symlink(), p.resolve()) for p in i.iterdir()))
+        calls.append(("report", i.name))
+
+    monkeypatch.setattr(tapir, "step_viralquest", vq)
+    monkeypatch.setattr(tapir, "step_viralquest_report", report)
+    return calls, staged
+
+
+def test_report_not_run_when_only_one_sample_succeeded(monkeypatch, tmp_path, logs):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "B"],
+                                 fail=("B",), partial_json=("B",))
+    with pytest.raises(SystemExit) as exc:
+        tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert exc.value.code == 1
+    assert not [c for c in calls if c[0] == "report"]
+    assert any("[FAILED]" in l and "B: vq died" in l for l in logs)
+
+
+def test_report_input_has_only_successful_samples(monkeypatch, tmp_path, logs):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "B", "C"],
+                                 fail=("B",), partial_json=("B",))
+    with pytest.raises(SystemExit) as exc:
+        tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert exc.value.code == 1
+    assert [c for c in calls if c[0] == "report"] == [("report", "viralquest_report_input")]
+    vq_root = (tmp_path / "out" / "final_results" / "viralquest").resolve()
+    assert staged == [[("A", True, vq_root / "A"), ("C", True, vq_root / "C")]]
+    # nothing deleted from the real results
+    assert (vq_root / "B" / "B_contigs_viralquest.json").exists()
+    # summary logged before the exit
+    assert any("Failed samples: B" in l for l in logs)
+
+
+def test_stale_staging_links_are_removed(monkeypatch, tmp_path):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "C"])
+    stage = tmp_path / "out" / "final_results" / "viralquest_report_input"
+    stage.mkdir(parents=True)
+    (stage / "OLD").symlink_to(tmp_path)
+    tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert [n for n, _, _ in staged[0]] == ["A", "C"]
+
+
+def test_resumed_checkpointed_samples_count_as_successful(monkeypatch, tmp_path):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "B"])
+    vq_root = tmp_path / "out" / "final_results" / "viralquest"
+    for s in ("A", "B"):
+        d = vq_root / s
+        d.mkdir(parents=True)
+        (d / ".done_viralquest").write_text("")
+        (d / f"{s}_contigs_viralquest.json").write_text("{}")
+    # step_viralquest returns immediately on the checkpoint (writes nothing)
+    monkeypatch.setattr(tapir, "step_viralquest",
+                        lambda c, od, t, o, v: od / "x.fa")
+    tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert [n for n, _, _ in staged[0]] == ["A", "B"]
