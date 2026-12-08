@@ -27,10 +27,10 @@ Per sample:
   3b. SPAdes --rnaviral - RNA-virus-optimised de novo assembly
   4.  MEGAHIT        - Complementary de novo assembly (meta-sensitive)
   5.  MMseqs2        - Pool the assemblers and dereplicate (95% ANI)
-After all samples:
-  6.  Cross-sample   - Consolidation and dereplication of all samples
-  7.  ViralQuest 3   - One annotation run on the consolidated FASTA; results
-                       are collected into `final_results/`
+  6.  ViralQuest 3   - Annotation of the sample's merged contigs; results go to
+                       `final_results/viralquest/<sample>/`
+After all samples: viralquest-report joins the per-sample ViralQuest results
+(two or more) into one report.  Samples are never pooled.
 
 --mode srna: single-end small-RNA libraries
 -------------------------------------------
@@ -1139,137 +1139,6 @@ def step_viralquest(
     return viral_fa
 
 
-# ─── Step 6: Cross-sample consolidation ─────────────────────────────────────
-
-def step_cross_sample_consolidation(
-    sample_data: list[tuple[str, Path]],
-    out_dir: Path,
-    threads: int,
-    min_seq_id: float = 0.95,
-    min_cov: float = 0.95,
-) -> Path:
-    """
-    Consolidate assembly outputs from all samples into a single
-    non-redundant FASTA for a single global ViralQuest annotation run.
-
-    For each sample, ``merged_fa`` (all assembled contigs, from step 5) is
-    written to a single pool.  Each sequence header already carries the sample
-    name (added in step 5) for downstream provenance tracking.
-
-    Cross-sample redundancy is then removed with MMseqs2 ``easy-linclust`` at
-    ``min_seq_id`` identity and ``min_cov`` coverage of the shorter sequence
-    (``--cov-mode 1``), so that viruses shared across libraries appear only once
-    in the input to ViralQuest.
-
-    Parameters
-    ----------
-    sample_data : list of (sample, merged_fa)
-        Per-sample tuples produced by the main sample loop.
-    out_dir : Path
-        Output directory for this step.
-    threads : int
-        CPU threads for MMseqs2.
-    min_seq_id : float
-        Minimum nucleotide sequence identity for clustering  [default: 0.95].
-    min_cov : float
-        Minimum coverage of the shorter sequence  [default: 0.95].
-
-    Returns
-    -------
-    Path
-        Path to the consolidated, deduplicated FASTA ready for ViralQuest.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    done         = out_dir / ".done_cross_sample_consolidation"
-    consolidated = out_dir / "all_samples_consolidated.fasta"
-
-    if _checkpoint_exists(done):
-        return consolidated
-
-    # ── Per-sample: pool merged_fa ────────────────────────────────────────────
-    all_raw = out_dir / "all_samples_raw.fa"
-    total_seqs = 0
-
-    with open(all_raw, "w") as fout:
-        for sample, merged_fa in sample_data:
-            seen: set[str] = set()
-            count = 0
-
-            if merged_fa.exists() and merged_fa.stat().st_size > 0:
-                with open(merged_fa) as fin:
-                    header: str | None = None
-                    seq_lines: list[str] = []
-                    for line in fin:
-                        if line.startswith(">"):
-                            if header is not None and header not in seen:
-                                fout.write(header + "\n")
-                                fout.writelines(seq_lines)
-                                seen.add(header)
-                                count += 1
-                            orig_id = line[1:].split()[0].strip()
-                            header  = f">{orig_id}"  # sample name already embedded since step 5
-                            seq_lines = []
-                        else:
-                            seq_lines.append(line)
-                    # flush last record
-                    if header is not None and header not in seen:
-                        fout.write(header + "\n")
-                        fout.writelines(seq_lines)
-                        seen.add(header)
-                        count += 1
-
-            log.info(f"  {sample}: {count:,} sequences prepared")
-            total_seqs += count
-
-    log.info(f"  Total across all samples before dedup: {total_seqs:,} sequences")
-
-    if total_seqs == 0:
-        log.warning("No sequences to consolidate. Producing empty FASTA.")
-        all_raw.unlink(missing_ok=True)
-        consolidated.touch()
-        _mark_done(done)
-        return consolidated
-
-    # ── Cross-sample MMseqs2 dereplication ────────────────────────────────────
-    mmseqs_prefix = out_dir / "consolidated_mmseqs"
-    tmp_dir       = out_dir / "mmseqs_tmp"
-    tmp_dir.mkdir(exist_ok=True)
-
-    _run([
-        "mmseqs", "easy-linclust",
-        all_raw,
-        mmseqs_prefix,
-        tmp_dir,
-        "--threads",      threads,
-        "--min-seq-id",   str(min_seq_id),
-        "-c",             str(min_cov),
-        "--cov-mode",     "1",
-        "--cluster-mode", "0",      # set cover (greedy=2 has off-by-one bug in parallel)
-    ], step="MMseqs2 linclust (cross-sample consolidation)")
-
-    rep_seqs = Path(f"{mmseqs_prefix}_rep_seq.fasta")
-    if not rep_seqs.exists():
-        log.error(
-            f"MMseqs2 representative FASTA not found: {rep_seqs}\n"
-            "Check MMseqs2 installation and version."
-        )
-        sys.exit(1)
-
-    shutil.copy(rep_seqs, consolidated)
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    all_raw.unlink(missing_ok=True)
-
-    n_out     = _count_sequences(consolidated)
-    n_removed = total_seqs - n_out
-    log.info(_c(GREEN + BOLD,
-        f"  Cross-sample consolidation: {n_out:,} representative sequences "
-        f"({n_removed:,} redundant removed from {len(sample_data)} sample(s))"
-    ))
-
-    _mark_done(done)
-    return consolidated
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # sRNA MODE
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1731,7 +1600,7 @@ def step_srna_merge(
 # ══════════════════════════════════════════════════════════════════════════════
 
 RNA_STEPS: tuple[str, ...] = ("fastp", "host", "rnaspades", "rnaviral",
-                              "megahit", "merge", "cross_sample", "viralquest")
+                              "megahit", "merge", "viralquest", "report")
 SRNA_STEPS: tuple[str, ...] = ("fastp", "host", "bacteria", "assembly",
                                "merge", "viralquest", "report")
 SKIP_STEP_CHOICES: list[str] = list(dict.fromkeys(RNA_STEPS + SRNA_STEPS))
@@ -1763,6 +1632,11 @@ def _build_parser() -> argparse.ArgumentParser:
         --blastn-local /dbs/nt/nt \\
         --llm-type google --llm-model gemini-2.0-flash --llm-tokens low \\
         --llm-api-key $GEMINI_KEY
+
+━━━ Long-RNA output (--mode rna) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ViralQuest runs once per sample; viralquest-report then joins the
+  per-sample results (two or more) into final_results/viralquest_report/.
+  Samples are never pooled.
 
 ━━━ Small-RNA run (--mode srna) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   tapir --mode srna -i /data/srna -o /results \\
@@ -1820,8 +1694,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # ViralQuest 3
     vq = p.add_argument_group("ViralQuest 3 / Databases")
     vq.add_argument("--viralquest-bin", default="viralquest", metavar="PATH",
-                    help="ViralQuest executable; version 3 or newer. In srna "
-                         "mode the report executable must be named "
+                    help="ViralQuest executable; version 3 or newer. The "
+                         "report executable must be named "
                          "<PATH>-report and sit next to it (a wrapper "
                          "'viralquest3' needs 'viralquest3-report')  "
                          "[%(default)s]")
@@ -1929,17 +1803,6 @@ def _build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--srna-merge-cov", type=float, default=0.9, metavar="FLOAT",
                     help="MMseqs2 coverage for merging sRNA assemblies  "
                          "[%(default)s]")
-
-    # Cross-sample consolidation parameters
-    cs = p.add_argument_group("Cross-sample consolidation (step 6)")
-    cs.add_argument(
-        "--cross-sample-id", type=float, default=0.95, metavar="FLOAT",
-        help="Min nucleotide identity for cross-sample MMseqs2 dereplication  [%(default)s]",
-    )
-    cs.add_argument(
-        "--cross-sample-cov", type=float, default=0.95, metavar="FLOAT",
-        help="Min coverage of the shorter sequence for cross-sample clustering  [%(default)s]",
-    )
 
     return p
 
@@ -2133,21 +1996,105 @@ def step_viralquest_report(
     _run(cmd, step="viralquest-report")
 
 
+def _report_name(output_dir: Path) -> str:
+    """Dataset name for ``viralquest-report -n`` (1-64 chars, alnum first)."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.resolve().name)
+    return name.lstrip("._-")[:64] or "tapir"
+
+
+def _exit_message(exc: BaseException) -> str:
+    """Short text for a caught ``SystemExit`` / exception."""
+    if isinstance(exc, SystemExit) and not isinstance(exc.code, str):
+        return f"exit code {exc.code}"
+    return str(exc) or type(exc).__name__
+
+
+def _viralquest_setup(
+    args: argparse.Namespace, mode: str,
+) -> tuple[bool, VQOptions, tuple[int, int, int]]:
+    """Check the required executables and read the ViralQuest version.
+
+    Returns ``(run_vq, vq_opts, vq_version)``.  ``viralquest-report`` is
+    required unless ``viralquest`` or ``report`` is skipped.
+    """
+    run_vq = "viralquest" not in args.skip_steps
+    vq_opts = VQOptions.from_args(args)
+    need_report = run_vq and "report" not in args.skip_steps
+    _check_tools(required_tools(
+        mode, run_vq, vq_opts.bin,
+        viralquest_report_bin(vq_opts.bin) if need_report else None))
+    vq_version = get_viralquest_version(vq_opts.bin) if run_vq else (0, 0, 0)
+    return run_vq, vq_opts, vq_version
+
+
+def _finish_run(
+    args: argparse.Namespace,
+    final_results_dir: Path,
+    vq_root: Path,
+    vq_opts: VQOptions,
+    succeeded: list[str],
+    skipped: list[str],
+    failed: list[str],
+) -> None:
+    """Log the skipped/failed summary, then build the consolidated report."""
+    if skipped:
+        log.warning(f"  Skipped (no data left): {', '.join(skipped)}")
+    if failed:
+        log.error(_c(RED, f"  Failed samples: {', '.join(failed)}"))
+
+    # Consolidated report over the samples that succeeded in this run (those
+    # with a ViralQuest JSON, including ones resumed from a checkpoint).  They
+    # are symlinked into a staging dir so failed or stale directories in
+    # ``vq_root`` are never ingested and nothing in ``vq_root`` is deleted.
+    good = [s for s in succeeded
+            if (vq_root / s).is_dir() and any((vq_root / s).glob("*_viralquest.json"))]
+    if "report" in args.skip_steps:
+        log.info(">>  viralquest-report skipped by user")
+    elif len(good) >= 2:
+        stage = final_results_dir / "viralquest_report_input"
+        stage.mkdir(parents=True, exist_ok=True)
+        for old in stage.iterdir():
+            if old.is_symlink():
+                old.unlink()
+        if any(stage.iterdir()):  # real files: never delete, move the dir aside
+            bak = stage.with_name(stage.name + ".bak")
+            n = 1
+            while bak.exists() or bak.is_symlink():
+                n += 1
+                bak = stage.with_name(f"{stage.name}.bak{n}")
+            stage.rename(bak)
+            log.warning(f"  {stage.name} held non-symlink entries; moved to {bak}")
+            stage.mkdir()
+        for s in good:
+            (stage / s).symlink_to((vq_root / s).resolve())
+        step_viralquest_report(
+            stage, final_results_dir / "viralquest_report",
+            _report_name(args.output_dir), vq_opts, args.threads)
+    else:
+        log.info(f"  {len(good)} successful ViralQuest result(s): the "
+                 "consolidated report needs at least 2")
+
+
 def run_rna(args: argparse.Namespace) -> None:
     """
     Orchestrate the full TAPIR pipeline for all sample pairs in the input
     directory.
 
-    Per-sample steps (1–5):
+    Per-sample steps (1–6):
       1. Quality control           (fastp)
       2. Host removal              (Bowtie2)
-      3. rnaSPAdes assembly
+      3. rnaSPAdes and SPAdes --rnaviral assemblies
       4. MEGAHIT assembly
       5. Cross-assembly dedup      (MMseqs2)
+      6. Viral annotation          (ViralQuest, on the sample's merged contigs)
 
-    Global steps (after all samples):
-      6. Cross-sample consolidation (MMseqs2, header renaming)
-      7. Viral annotation           (ViralQuest — one run on consolidated FASTA)
+    Samples are never pooled.  After the loop, ``viralquest-report`` joins the
+    per-sample ViralQuest results (two or more) into one report.
+
+    Error isolation: a failing assembly step keeps its previous behaviour
+    (the run aborts).  A ViralQuest failure for one sample is logged and the
+    batch continues; the run then exits with status 1 and the failed sample is
+    left out of the report.
 
     Each step writes a ``.done_*`` sentinel file; re-running the same command
     resumes from the last completed step automatically.
@@ -2155,10 +2102,8 @@ def run_rna(args: argparse.Namespace) -> None:
     log_path, final_results_dir = _init_run(args)
 
     # ── Tool availability check ───────────────────────────────────────────────
-    run_vq = "viralquest" not in args.skip_steps
-    _check_tools(required_tools("rna", run_vq, args.viralquest_bin))
-    vq_opts = VQOptions.from_args(args)
-    vq_version = get_viralquest_version(args.viralquest_bin) if run_vq else (0, 0, 0)
+    run_vq, vq_opts, vq_version = _viralquest_setup(args, "rna")
+    vq_root = final_results_dir / "viralquest"
 
     # ── Build host index once (shared across all samples) ────────────────────
     host_idx: Path | None = None
@@ -2176,9 +2121,10 @@ def run_rna(args: argparse.Namespace) -> None:
     pairs = _find_read_pairs(args.input_dir, args.r1_suffix, args.r2_suffix)
     log.info(f"  Samples detected : {len(pairs)}")
 
-    # ── Per-sample loop (steps 1–5) ───────────────────────────────────────────
-    # sample_data collects (sample, merged_fa) for cross-sample step.
-    sample_data: list[tuple[str, Path]] = []
+    # ── Per-sample loop (steps 1–6) ───────────────────────────────────────────
+    succeeded: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
 
     for r1_raw, r2_raw in pairs:
         sample = r1_raw.name.replace(args.r1_suffix, "").rstrip("_")
@@ -2215,6 +2161,7 @@ def run_rna(args: argparse.Namespace) -> None:
                     f"  [SKIP]  {sample}: 0 non-host reads after host removal "
                     "(100% host?). Skipping assembly steps."
                 )
+                skipped.append(sample)
                 continue
         else:
             r1_nh, r2_nh = r1_qc, r2_qc
@@ -2280,6 +2227,7 @@ def run_rna(args: argparse.Namespace) -> None:
                 f"  [SKIP]  {sample}: merged assembly is empty. "
                 "Skipping this sample."
             )
+            skipped.append(sample)
             continue
 
         # Collect per-sample QC report into final_results/
@@ -2289,70 +2237,30 @@ def run_rna(args: argparse.Namespace) -> None:
             global_results_dir=final_results_dir,
         )
 
+        # Step 6 - ViralQuest on this sample's merged contigs (failures are
+        # isolated: logged, the batch goes on, exit status 1 at the end)
+        if run_vq:
+            try:
+                step_viralquest(
+                    merged_fa, vq_root / sample, args.threads,
+                    vq_opts, vq_version)
+            except (SystemExit, Exception) as exc:
+                log.error(_c(RED, f"  [FAILED]  {sample} FAILED at "
+                                  f"viralquest: {_exit_message(exc)}"))
+                failed.append(sample)
+                continue
+        else:
+            log.info(">>  ViralQuest skipped by user (--skip-steps viralquest)")
+
         # ── Per-sample summary ────────────────────────────────────────────────
         log.info("")
         log.info(_c(GREEN + BOLD, f"  [OK]  {sample} - per-sample steps complete"))
         log.info(f"    Merged assembly : {merged_fa}")
+        succeeded.append(sample)
 
-        sample_data.append((sample, merged_fa))
-
-    # ── Step 6: Cross-sample consolidation ───────────────────────────────────
-    log.info("")
-    log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-    log.info(_c(BOLD + CYAN, "  Step 6: Cross-sample consolidation"))
-    log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-
-    if not sample_data:
-        log.warning("No samples produced usable assemblies. Skipping steps 6–7.")
-    else:
-        if "cross_sample" not in args.skip_steps:
-            consolidated_fa = step_cross_sample_consolidation(
-                sample_data=sample_data,
-                out_dir=args.output_dir / "09_cross_sample",
-                threads=args.threads,
-                min_seq_id=args.cross_sample_id,
-                min_cov=args.cross_sample_cov,
-            )
-        else:
-            consolidated_fa = args.output_dir / "09_cross_sample" / "all_samples_consolidated.fasta"
-            log.info(">>  Cross-sample consolidation skipped by user (--skip-steps cross_sample)")
-
-        # ── Step 7: ViralQuest (global) ─────────────────────────────────────
-        log.info("")
-        log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-        log.info(_c(BOLD + CYAN, "  Step 7: ViralQuest (global)"))
-        log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-
-        vq_sample = "all_samples"
-        vq_out_dir = args.output_dir / "10_viralquest"
-
-        if "viralquest" not in args.skip_steps:
-            if not consolidated_fa.exists() or consolidated_fa.stat().st_size == 0:
-                log.warning(
-                    "Consolidated FASTA is empty or missing — skipping ViralQuest."
-                )
-            else:
-                viral_fa = step_viralquest(
-                    contigs=consolidated_fa,
-                    out_dir=vq_out_dir,
-                    threads=args.threads,
-                    opts=vq_opts,
-                    version=vq_version,
-                )
-                collect_viralquest_outputs(
-                    vq_dir=vq_out_dir,
-                    contigs_stem=consolidated_fa.stem,
-                    name=vq_sample,
-                    dest=final_results_dir,
-                )
-                log.info(f"    Consolidated FASTA : {consolidated_fa}")
-                if viral_fa.exists():
-                    log.info(
-                        f"    Viral sequences    : {viral_fa} "
-                        f"({_count_sequences(viral_fa):,} sequences)"
-                    )
-        else:
-            log.info(">>  ViralQuest skipped by user (--skip-steps viralquest)")
+    # Summary first, so it is never lost if the report step exits
+    _finish_run(args, final_results_dir, vq_root, vq_opts,
+                succeeded, skipped, failed)
 
     # ── Pipeline summary ──────────────────────────────────────────────────────
     log.info("")
@@ -2362,6 +2270,8 @@ def run_rna(args: argparse.Namespace) -> None:
     log.info(_c(BOLD + CYAN, "═" * 58))
     log.info(f"  Full log      : {log_path}")
     log.info(f"  Final results : {final_results_dir}")
+    if failed:
+        sys.exit(1)
 
 
 def _srna_has_data(fa: Path, sample: str, what: str) -> bool:
@@ -2371,12 +2281,6 @@ def _srna_has_data(fa: Path, sample: str, what: str) -> bool:
                     "Skipping this sample.")
         return False
     return True
-
-
-def _report_name(output_dir: Path) -> str:
-    """Dataset name for ``viralquest-report -n`` (1-64 chars, alnum first)."""
-    name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.resolve().name)
-    return name.lstrip("._-")[:64] or "tapir"
 
 
 def run_srna(args: argparse.Namespace) -> None:
@@ -2396,13 +2300,7 @@ def run_srna(args: argparse.Namespace) -> None:
     """
     log_path, final_results_dir = _init_run(args)
 
-    run_vq = "viralquest" not in args.skip_steps
-    vq_opts = VQOptions.from_args(args)
-    need_report = run_vq and "report" not in args.skip_steps
-    _check_tools(required_tools(
-        "srna", run_vq, vq_opts.bin,
-        viralquest_report_bin(vq_opts.bin) if need_report else None))
-    vq_version = get_viralquest_version(vq_opts.bin) if run_vq else (0, 0, 0)
+    run_vq, vq_opts, vq_version = _viralquest_setup(args, "srna")
 
     use_host = not args.skip_host_removal and "host" not in args.skip_steps
     host_idx: Path | None = None
@@ -2506,51 +2404,13 @@ def run_srna(args: argparse.Namespace) -> None:
             else:
                 skipped.append(sample)
         except (SystemExit, Exception) as exc:  # one bad library must not stop the batch
-            if isinstance(exc, SystemExit) and not isinstance(exc.code, str):
-                msg = f"exit code {exc.code}"
-            else:
-                msg = str(exc) or type(exc).__name__
             log.error(_c(RED, f"  [FAILED]  {sample} FAILED at "
-                              f"{current_step[0]}: {msg}"))
+                              f"{current_step[0]}: {_exit_message(exc)}"))
             failed.append(sample)
 
     # Summary first, so it is never lost if the report step exits
-    if skipped:
-        log.warning(f"  Skipped (no data left): {', '.join(skipped)}")
-    if failed:
-        log.error(_c(RED, f"  Failed samples: {', '.join(failed)}"))
-
-    # Consolidated report over the samples that succeeded in this run (those
-    # with a ViralQuest JSON, including ones resumed from a checkpoint).  They
-    # are symlinked into a staging dir so failed or stale directories in
-    # ``vq_root`` are never ingested and nothing in ``vq_root`` is deleted.
-    good = [s for s in succeeded
-            if (vq_root / s).is_dir() and any((vq_root / s).glob("*_viralquest.json"))]
-    if "report" in args.skip_steps:
-        log.info(">>  viralquest-report skipped by user")
-    elif len(good) >= 2:
-        stage = final_results_dir / "viralquest_report_input"
-        stage.mkdir(parents=True, exist_ok=True)
-        for old in stage.iterdir():
-            if old.is_symlink():
-                old.unlink()
-        if any(stage.iterdir()):  # real files: never delete, move the dir aside
-            bak = stage.with_name(stage.name + ".bak")
-            n = 1
-            while bak.exists() or bak.is_symlink():
-                n += 1
-                bak = stage.with_name(f"{stage.name}.bak{n}")
-            stage.rename(bak)
-            log.warning(f"  {stage.name} held non-symlink entries; moved to {bak}")
-            stage.mkdir()
-        for s in good:
-            (stage / s).symlink_to((vq_root / s).resolve())
-        step_viralquest_report(
-            stage, final_results_dir / "viralquest_report",
-            _report_name(args.output_dir), vq_opts, args.threads)
-    else:
-        log.info(f"  {len(good)} successful ViralQuest result(s): the "
-                 "consolidated report needs at least 2")
+    _finish_run(args, final_results_dir, vq_root, vq_opts,
+                succeeded, skipped, failed)
 
     log.info("")
     log.info(_c(BOLD + CYAN, "═" * 58))

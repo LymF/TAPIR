@@ -21,14 +21,17 @@ Breaking release: the command line, the step list and the output layout changed.
 - `environment.yml`: one conda environment with TAPIR, all external tools and ViralQuest 3 (`dev` branch), so a single `conda env create` replaces the separate installs
 
 ### Changed
-- ViralQuest interface rewritten for ViralQuest 3 (`dev` branch, 3.1.0); output layout follows its `fastas/` and `*_viralquest.{html,json,xlsx,sqlite}` files, and `final_results/` now holds `all_samples_viral_contigs.fasta` and `all_samples_viralquest.*`
+- ViralQuest interface rewritten for ViralQuest 3 (`dev` branch, 3.1.0); output layout follows its `fastas/` and `*_viralquest.{html,json,xlsx,sqlite}` files, and results are written per sample to `final_results/viralquest/<sample>/`
 - In rna mode the host genome is now also passed to ViralQuest for EVE screening (needs ViralQuest >= 3.1; `--no-eve-screen` disables it; costs extra time)
 - `--email` is optional: with neither `--blastn-local` nor `--email`, ViralQuest runs without BLASTn
 - ViralQuest is no longer a Python dependency; install it separately
-- Long-RNA step numbering: assembly merge is step 5, cross-sample consolidation step 6, ViralQuest step 7
+- Long-RNA step numbering: assembly merge is step 5, ViralQuest step 6
+- rna mode now runs ViralQuest per sample on each sample's merged contigs and joins the results with `viralquest-report`, as `--mode srna` does; `report` is a new rna `--skip-steps` value and the `viralquest-report` executable is checked at start unless `viralquest` or `report` is skipped
+- In rna mode a ViralQuest failure for one sample does not stop the batch; the run exits with status 1 if any sample failed
 - In sRNA mode a failed library does not stop the batch; the run exits with status 1 if any library failed
 
 ### Removed
+- The cross-sample consolidation step, the `--cross-sample-id` and `--cross-sample-cov` options and the `cross_sample` value of `--skip-steps` (samples are no longer pooled; the `09_cross_sample/` and `10_viralquest/` directories no longer exist)
 - CAP3 (`--cap3`, `--no-cap3`)
 - COBRA contig extension (`--cobra-*`, `cobra-meta` dependency)
 - Read mapping and coverage steps (`mapping`, `coverage` in `--skip-steps`; `coverm` dependency)

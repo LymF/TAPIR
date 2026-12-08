@@ -17,7 +17,7 @@
 
 **TAPIR** is an end-to-end, checkpoint-aware pipeline for the discovery and annotation of RNA viruses from metatranscriptomic data. It has two modes:
 
-- **`--mode rna`** (default): paired-end long-RNA Illumina reads. Quality control, host decontamination, triple *de novo* assembly, per-sample dereplication, cross-sample consolidation and one ViralQuest run over all samples.
+- **`--mode rna`** (default): paired-end long-RNA Illumina reads. Quality control, host decontamination, triple *de novo* assembly, per-sample dereplication and one ViralQuest run per sample, followed by a consolidated `viralquest-report`.
 - **`--mode srna`**: single-end small-RNA libraries. Adapter trimming, host (and optional bacteria) removal, size selection, four assemblies, an MMseqs2 merge and one ViralQuest run per library, followed by a consolidated `viralquest-report`.
 
 Taxonomic identification and annotation are done by [ViralQuest](https://github.com/gabrielvpina/viralquest) 3, which is installed separately (see [Installing ViralQuest 3](#installing-viralquest-3)).
@@ -28,7 +28,7 @@ Taxonomic identification and annotation are done by [ViralQuest](https://github.
 
 ### Long-RNA mode (`--mode rna`)
 
-Steps 1-5 run independently for each sample. Steps 6-7 run once across all samples.
+Steps 1-6 run independently for each sample; samples are never pooled. `viralquest-report` runs once at the end and joins the per-sample ViralQuest results.
 
 ```
 paired FASTQ
@@ -38,10 +38,10 @@ paired FASTQ
                                    +-> 3b SPAdes --rnaviral --+--> 5 MMseqs2 dereplication (95%, per sample)
                                    +-> 4  MEGAHIT ------+                     |
                                                                               v
-                                    6 MMseqs2 cross-sample consolidation (all samples)
+                                                  6 ViralQuest 3 (per sample)
                                                                               |
                                                                               v
-                                                        7 ViralQuest 3 (one run)
+                                                      viralquest-report (all samples)
 ```
 
 | Step | Tool | Description |
@@ -52,8 +52,8 @@ paired FASTQ
 | 3b | SPAdes `--rnaviral` | RNA virus-optimised *de novo* assembly |
 | 4 | MEGAHIT | Meta-sensitive *de novo* assembly |
 | 5 | MMseqs2 | Pool all assemblers and dereplicate at 95% ANI (per sample) |
-| 6 | MMseqs2 | Cross-sample consolidation: concatenate all samples and dereplicate at 95% ANI |
-| 7 | ViralQuest 3 | BLAST, HMM, synteny, sequence quality and optional LLM scoring (one run over all samples) |
+| 6 | ViralQuest 3 | BLAST, HMM, synteny, sequence quality and optional LLM scoring, run on each sample's merged contigs |
+| - | `viralquest-report` | Consolidated report over the samples that succeeded (needs at least two) |
 
 ### Small-RNA mode (`--mode srna`)
 
@@ -136,7 +136,7 @@ tapir --version
 viralquest -v                              # ViralQuest v3.1.0
 ```
 
-`tapir` finds `viralquest` on the PATH of the active environment, so `--viralquest-bin` is not needed. Pass `--vq-db-dir ~/viral-dbs` (the folder you gave to `viralquest-download`) when you run TAPIR. The external tools that `viralquest-setup` would otherwise fetch with pixi (diamond, blast, salmon, minimap2, jellyfish, cap3) come from conda in this file, so `viralquest-setup` is not needed. Optional extras (NR, `core_nt`) are described in [Installing ViralQuest 3](#installing-viralquest-3).
+`tapir` finds `viralquest` on the PATH of the active environment, so `--viralquest-bin` is not needed. Pass `--vq-db-dir ~/viral-dbs` (the folder you gave to `viralquest-download`) when you run TAPIR. The external tools that `viralquest-setup` would otherwise fetch with pixi (diamond, blast, salmon, minimap2, jellyfish) come from conda in this file, so `viralquest-setup` is not needed. Optional extras (NR, `core_nt`) are described in [Installing ViralQuest 3](#installing-viralquest-3).
 
 The methods below install pieces separately.
 
@@ -317,6 +317,8 @@ tapir \
 
 `--email` is optional. Without `--email` and without `--blastn-local`, ViralQuest runs without BLASTn.
 
+ViralQuest runs once per sample on that sample's merged contigs; `viralquest-report` (which must sit next to the ViralQuest executable) then joins the per-sample results into `final_results/viralquest_report/` when two or more samples succeeded. Use `--skip-steps report` to skip the joined report.
+
 ### Full long-RNA run with local databases and LLM scoring
 
 ```bash
@@ -367,7 +369,7 @@ tapir ... --skip-steps fastp host
 
 Valid steps depend on the mode:
 
-- `rna`: `fastp host rnaspades rnaviral megahit merge cross_sample viralquest`
+- `rna`: `fastp host rnaspades rnaviral megahit merge viralquest report`
 - `srna`: `fastp host bacteria assembly merge viralquest report`
 
 ### Local LLM via Ollama
@@ -417,13 +419,6 @@ tapir ... --nr-dmnd /dbs/nr.dmnd --llm-type ollama --llm-model qwen3:8b --llm-to
 | `--mink` | `21` | Minimum k-mer size |
 | `--maxk` | `141` | Maximum k-mer size |
 | `--min-contig-len` | `500` | Minimum contig length after assembly |
-
-### Cross-sample consolidation (rna mode, step 6)
-
-| Parameter | Default | Description |
-|---|---|---|
-| `--cross-sample-id` | `0.95` | Min nucleotide identity for cross-sample MMseqs2 clustering |
-| `--cross-sample-cov` | `0.95` | Min coverage of the shorter sequence |
 
 ### sRNA mode (`--mode srna`)
 
@@ -484,7 +479,7 @@ Both modes share these options. The right column is the ViralQuest 3.1.0 option 
 
 ### Long-RNA mode
 
-`final_results/` holds the key deliverables; the numbered directories hold the intermediate outputs.
+Each sample gets its own ViralQuest run. `final_results/` holds the per-sample results and the consolidated report; the sample directories hold the intermediate outputs.
 
 ```
 results/
@@ -493,11 +488,11 @@ results/
 │   ├── fastp_reports/
 │   │   ├── sample1_fastp.html          <- per-sample QC report
 │   │   └── ...
-│   ├── all_samples_viral_contigs.fasta <- confirmed viral sequences (all samples)
-│   ├── all_samples_viralquest.html     <- interactive ViralQuest report
-│   ├── all_samples_viralquest.json
-│   ├── all_samples_viralquest.xlsx
-│   └── all_samples_viralquest.sqlite
+│   ├── viralquest/
+│   │   ├── sample1/                    <- ViralQuest 3 output for this sample
+│   │   └── sample2/
+│   ├── viralquest_report_input/        <- symlinks to the samples that succeeded
+│   └── viralquest_report/              <- viralquest-report output (two or more samples)
 ├── host_index/                         <- shared Bowtie2 host index (built once)
 ├── sample1/
 │   ├── 01_fastp/
@@ -505,12 +500,11 @@ results/
 │   ├── 03a_rnaspades/
 │   ├── 03b_rnaviral/
 │   ├── 04_megahit/
-│   └── 05_merge/                       <- per-sample dereplication
-├── sample2/  ...
-├── 09_cross_sample/
-│   └── all_samples_consolidated.fasta  <- cross-sample dereplicated input to ViralQuest
-└── 10_viralquest/                      <- ViralQuest 3 output directory
+│   └── 05_merge/                       <- per-sample dereplication; sample1_merged_nr.fa goes to ViralQuest
+└── sample2/  ...
 ```
+
+A failed ViralQuest run does not stop the batch: the failure is logged, the other samples continue, the failed sample is left out of the report, and TAPIR exits with status 1 at the end. Failures in the assembly steps still stop the run.
 
 Sequence headers carry provenance: `>{sample}|{assembler}__{original_contig_id}`. ViralQuest 3 keeps the input contig names.
 
