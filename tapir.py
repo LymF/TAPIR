@@ -18,7 +18,7 @@
 TAPIR is a modular end-to-end pipeline for viral discovery from paired-end
 metatranscriptomics short-read data. Starting from raw FASTQ files, TAPIR
 performs quality control, host decontamination, dual-strategy de novo assembly,
-redundancy removal, contig extension, and taxonomic identification of RNA viruses.
+redundancy removal, and taxonomic identification of RNA viruses.
 
 Assembly strategy
 -----------------
@@ -42,16 +42,13 @@ Pipeline steps
   3.  rnaSPAdes      - RNA-aware de novo assembly
   4.  MEGAHIT        - Complementary de novo assembly (meta-sensitive)
   5.  MMseqs2        - Cross-assembly dereplication at 95% ANI
-  6.  Bowtie2 + SAM  - Map cleaned reads back to merged assembly
-  7.  CoverM         - Per-contig mean coverage estimation
-  8.  COBRA          - Contig Overlap Based Re-Assembly for genome extension
-  9.  ViralQuest     - BLAST + HMM + optional LLM-assisted viral annotation
-  10. Collect results - QC reports, viral FASTAs, and annotation files aggregated into `final_results/`
+  6.  Cross-sample   - Consolidation and dereplication of all samples
+  7.  ViralQuest     - BLAST + HMM + optional LLM-assisted viral annotation
+  8.  Collect results - QC reports, viral FASTAs, and annotation files aggregated into `final_results/`
 
 Dependencies (see README for version requirements)
 ---------------------------------------------------
   fastp, bowtie2, samtools, spades.py (rnaSPAdes), megahit, mmseqs,
-  coverm (or jgi_summarize_bam_contig_depths), cobra-meta,
   viralquest, biopython
 
 Python requirement: >= 3.11
@@ -257,6 +254,22 @@ def _mark_done(flag: Path) -> None:
 
 
 # ─── Tool availability check ──────────────────────────────────────────────────
+
+RNA_REQUIRED_TOOLS: list[str] = [
+    "fastp", "bowtie2", "bowtie2-build", "samtools",
+    "spades.py", "megahit", "mmseqs",
+]
+SRNA_REQUIRED_TOOLS: list[str] = [
+    "fastp", "bowtie", "bowtie-build", "seqkit",
+    "spades.py", "velveth", "velvetg", "VelvetOptimiser.pl", "mmseqs",
+]
+
+
+def required_tools(mode: str, run_viralquest: bool, viralquest_bin: str) -> list[str]:
+    """Return the executables required for ``mode`` ("rna" or "srna")."""
+    base = RNA_REQUIRED_TOOLS if mode == "rna" else SRNA_REQUIRED_TOOLS
+    return list(base) + ([viralquest_bin] if run_viralquest else [])
+
 
 def _check_tools(tools: list[str]) -> None:
     """
@@ -882,307 +895,7 @@ def step_merge_assemblies(
     return merged
 
 
-# ─── Step 6: Read mapping back to merged assembly ─────────────────────────────
-
-def step_map_reads(
-    r1: Path,
-    r2: Path,
-    assembly: Path,
-    out_dir: Path,
-    threads: int,
-    sample: str,
-) -> Path:
-    """
-    Map non-host reads back to the merged assembly to produce a sorted BAM.
-
-    This mapping is required by both COBRA (for paired-end linkage inference)
-    and CoverM (for per-contig coverage calculation).  Bowtie2 is used with
-    default sensitivity; only concordantly mapped pairs are retained
-    (``--no-discordant --no-mixed``) to ensure clean coverage estimates and
-    reliable contig linkage information for COBRA.
-
-    Parameters
-    ----------
-    r1, r2 : Path
-        Non-host, quality-trimmed reads.
-    assembly : Path
-        Merged, dereplicated assembly FASTA.
-    out_dir : Path
-        Output directory for the BAM file and alignment statistics.
-    threads : int
-        CPU threads for Bowtie2 and samtools.
-    sample : str
-        Sample identifier for output file naming.
-
-    Returns
-    -------
-    Path
-        Path to the coordinate-sorted, indexed BAM file.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    done    = out_dir / ".done_mapping"
-    bam_out = out_dir / f"{sample}.sorted.bam"
-    idx     = out_dir / f"{sample}_assembly_idx"
-
-    if _checkpoint_exists(done):
-        return bam_out
-
-    _run(
-        ["bowtie2-build", "--threads", threads, assembly, idx],
-        step="bowtie2-build (assembly index)",
-    )
-
-    _run(
-        f"bowtie2 -p {threads} -x {idx} -1 {r1} -2 {r2} "
-        f"--no-discordant --no-mixed "
-        f"2> {out_dir / f'{sample}_map_back.log'} "
-        f"| samtools sort -@ {threads} -o {bam_out}",
-        step="bowtie2 (reads -> assembly)",
-        shell=True,
-    )
-
-    _run(["samtools", "index", bam_out], step="samtools index")
-    _mark_done(done)
-    return bam_out
-
-
-# ─── Step 7: Coverage estimation ─────────────────────────────────────────────
-
-def step_coverage(
-    bam: Path,
-    out_dir: Path,
-    sample: str,
-    threads: int,
-) -> Path:
-    """
-    Estimate mean per-contig sequencing coverage from the sorted BAM.
-
-    CoverM is preferred for its speed and accuracy; if it is not available,
-    ``jgi_summarize_bam_contig_depths`` from MetaBAT2 is used as a fallback.
-
-    The output is a two-column tab-separated file (contig_id \\t mean_coverage)
-    in the exact format expected by COBRA.
-
-    Parameters
-    ----------
-    bam : Path
-        Coordinate-sorted, indexed BAM file.
-    out_dir : Path
-        Output directory for the coverage file.
-    sample : str
-        Sample identifier for output file naming.
-    threads : int
-        CPU threads (used by CoverM).
-
-    Returns
-    -------
-    Path
-        Path to the two-column coverage TSV file.
-
-    Raises
-    ------
-    SystemExit
-        If neither CoverM nor jgi_summarize_bam_contig_depths is found.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    done     = out_dir / ".done_coverage"
-    cov_file = out_dir / f"{sample}_coverage.tsv"
-
-    if _checkpoint_exists(done):
-        return cov_file
-
-    if shutil.which("coverm"):
-        # ── CoverM (preferred) ────────────────────────────────────────────────
-        cov_raw = out_dir / f"{sample}_coverm_raw.tsv"
-        _run([
-            "coverm", "contig",
-            "--bam-files",   bam,
-            "--methods",     "mean",
-            "--threads",     threads,
-            "--output-file", cov_raw,
-        ], step="CoverM")
-
-        # CoverM header: "Contig\tMean" - drop header, keep columns 1 & 2
-        with open(cov_raw) as fin, open(cov_file, "w") as fout:
-            next(fin)  # skip header
-            for line in fin:
-                parts = line.strip().split("\t")
-                if len(parts) >= 2:
-                    fout.write(f"{parts[0]}\t{parts[1]}\n")
-        cov_raw.unlink(missing_ok=True)
-
-    elif shutil.which("jgi_summarize_bam_contig_depths"):
-        # ── jgi_summarize_bam_contig_depths (fallback) ────────────────────────
-        raw = out_dir / f"{sample}_jgi_raw.tsv"
-        _run([
-            "jgi_summarize_bam_contig_depths",
-            "--outputDepth", raw, bam,
-        ], step="jgi_summarize_bam_contig_depths")
-
-        # jgi output: contigName, contigLen, totalAvgDepth, bam1, bam1-var
-        with open(raw) as fin, open(cov_file, "w") as fout:
-            next(fin)  # skip header
-            for line in fin:
-                parts = line.strip().split("\t")
-                if len(parts) >= 2:
-                    fout.write(f"{parts[0]}\t{parts[2]}\n")  # col 3 = totalAvgDepth
-        raw.unlink(missing_ok=True)
-
-    else:
-        log.error(
-            "Coverage estimation requires 'coverm' or "
-            "'jgi_summarize_bam_contig_depths'.\n"
-            "Install CoverM: conda install -c bioconda coverm"
-        )
-        sys.exit(1)
-
-    log.info(f"  Coverage file written: {cov_file}")
-    _mark_done(done)
-    return cov_file
-
-
-# ─── Step 8: Contig extension (COBRA) ────────────────────────────────────────
-
-def step_cobra(
-    assembly: Path,
-    coverage: Path,
-    bam: Path,
-    out_dir: Path,
-    threads: int,
-    assembler_hint: str,
-    mink: int,
-    maxk: int,
-    cobra_min_length: int,
-    query: Path | None = None,
-) -> Path:
-    """
-    Extend contigs with COBRA (Contig Overlap Based Re-Assembly).
-
-
-    Assembler hint rationale for merged assemblies
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    TAPIR uses ``megahit`` as the default hint because:
-      - Both assemblers use compatible k-mer ranges (21-141)
-      - MEGAHIT's ``maxK`` is 141, giving an overlap of 141 bp
-      - Using ``megahit`` is the more conservative choice when contigs
-        from both assemblers are present in the same FASTA
-
-    Parameters
-    ----------
-    assembly : Path
-        Full merged assembly FASTA (all contigs, not just queries).
-    coverage : Path
-        Two-column coverage TSV (contig_id \\t mean_depth).
-    bam : Path
-        Sorted BAM of reads mapped to the assembly.
-    out_dir : Path
-        COBRA output directory.
-    threads : int
-        CPU threads (used for the internal BLASTn step).
-    assembler_hint : str
-        Assembler identifier passed to COBRA: 'megahit', 'metaspades', or 'idba'.
-    mink : int
-        Minimum k-mer size used during assembly.
-    maxk : int
-        Maximum k-mer size used during assembly (determines expected overlap).
-    cobra_min_length : int
-        Minimum contig length (bp) when auto-selecting query sequences.
-    query : Path | None
-        Optional FASTA or text file of query contig names/sequences.
-        If None, an automatic query is generated from the assembly.
-
-    Returns
-    -------
-    Path
-        Path to a merged FASTA containing all successfully extended
-        (circular + partial) and self-circular contigs.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    done = out_dir / ".done_cobra"
-
-    if _checkpoint_exists(done):
-        return _collect_cobra_outputs(out_dir)
-
-    # ── Auto-generate query if not provided ───────────────────────────────────
-    if query is None:
-        query = out_dir / "cobra_query_auto.fa"
-        n_q = _filter_by_length(assembly, query, cobra_min_length)
-        log.info(
-            f"  Auto-query: {n_q:,} contigs >= {cobra_min_length} bp selected for COBRA"
-        )
-        if n_q == 0:
-            log.warning(
-                "No contigs meet the COBRA query length threshold. "
-                "Consider lowering --cobra-min-len. Skipping COBRA."
-            )
-            _mark_done(done)
-            return assembly
-
-    _run([
-        "cobra-meta",
-        "-f",  assembly,
-        "-q",  query,
-        "-c",  coverage,
-        "-m",  bam,
-        "-a",  assembler_hint,
-        "-mink", mink,
-        "-maxk", maxk,
-        "-o",  out_dir,
-        "-t",  threads,
-        "-lm", "2",        # allow 2 mapping mismatches for linkage inference
-    ], step="COBRA")
-
-    _mark_done(done)
-    return _collect_cobra_outputs(out_dir)
-
-
-def _collect_cobra_outputs(cobra_dir: Path) -> Path:
-    """
-    Merge all positive COBRA output categories into a single FASTA.
-
-    COBRA assigns each query to one of six categories.  TAPIR collects the
-    three "success" categories:
-
-      - Category i   : self-circular contigs (complete circular genomes)
-      - Category ii-a: extended and circularised sequences
-      - Category ii-b: extended but non-circular sequences
-
-    Sequences from categories ii-c (failed extension), iii-a (orphan ends),
-    and iii-b (complex ends) are excluded as they do not represent improved
-    assemblies.
-
-    Returns
-    -------
-    Path
-        Path to the merged ``COBRA_extended_all.fa`` output file.
-    """
-    target_files = [
-        cobra_dir / "COBRA_category_i_self_circular.fa",
-        cobra_dir / "COBRA_category_ii-a_extended_circular_unique.fa",
-        cobra_dir / "COBRA_category_ii-b_extended_partial_unique.fa",
-    ]
-    merged_out = cobra_dir / "COBRA_extended_all.fa"
-
-    if merged_out.exists():
-        return merged_out
-
-    total = 0
-    with open(merged_out, "w") as fout:
-        for fa in target_files:
-            if fa.exists():
-                n = _count_sequences(fa)
-                total += n
-                log.info(f"  COBRA {fa.name}: {n:,} sequences")
-                with open(fa) as fin:
-                    fout.write(fin.read())
-            else:
-                log.debug(f"  COBRA output not present (skipping): {fa.name}")
-
-    log.info(_c(GREEN + BOLD, f"  COBRA total extended sequences: {total:,}"))
-    return merged_out
-
-
-# ─── Step 9: Viral identification (ViralQuest) ───────────────────────────────
+# ─── Step 7: Viral identification (ViralQuest) ───────────────────────────────
 
 def _restore_contig_headers(original_fasta: Path, viral_fa: Path) -> None:
     """Replace ViralQuest-assigned IDs (e.g. filename_seq123) with original headers.
@@ -1223,8 +936,6 @@ def step_viralquest(
     pfam_hmm:       Path | None = None,
     blastn_local:   Path | None = None,
     blastn_online_db: str = "nt",
-    max_orfs:       int  = 6,
-    cap3:           bool = True,
     llm_type:       str  | None = None,
     llm_model:      str  | None = None,
     llm_api_key:    str  | None = None,
@@ -1245,7 +956,7 @@ def step_viralquest(
     Parameters
     ----------
     contigs : Path
-        Input FASTA of candidate viral contigs (COBRA output).
+        Input FASTA of candidate viral contigs (consolidated assembly).
     out_dir : Path
         Working directory for ViralQuest; all output subdirectories are
         created here.
@@ -1289,12 +1000,9 @@ def step_viralquest(
         "-cpu", threads,
         "--blastn_online",   email,
         "--blastn_onlineDB", blastn_online_db,
-        "--maxORFs",         str(max_orfs),
     ]
     if blastn_local:
         cmd += ["-n", blastn_local.resolve()]
-    if cap3:
-        cmd += ["--cap3"]
 
     # ── Optional databases and HMM files ─────────────────────────────────────
     # Resolve to absolute paths — ViralQuest runs in out_dir, not the launch dir
@@ -1333,23 +1041,22 @@ def step_viralquest(
     return viral_fa
 
 
-# ─── Step 9: Cross-sample consolidation ─────────────────────────────────────
+# ─── Step 6: Cross-sample consolidation ─────────────────────────────────────
 
 def step_cross_sample_consolidation(
-    sample_data: list[tuple[str, Path, Path]],
+    sample_data: list[tuple[str, Path]],
     out_dir: Path,
     threads: int,
     min_seq_id: float = 0.95,
     min_cov: float = 0.95,
 ) -> Path:
     """
-    Consolidate assembly + COBRA outputs from all samples into a single
+    Consolidate assembly outputs from all samples into a single
     non-redundant FASTA for a single global ViralQuest annotation run.
 
-    For each sample, ``merged_fa`` (all assembled contigs, from step 5) and
-    ``cobra_fa`` (COBRA-extended contigs, from step 8) are combined so that no
-    contig is discarded regardless of COBRA outcome.  Each sequence header is
-    prefixed with ``SAMPLE|`` for downstream provenance tracking.
+    For each sample, ``merged_fa`` (all assembled contigs, from step 5) is
+    written to a single pool.  Each sequence header already carries the sample
+    name (added in step 5) for downstream provenance tracking.
 
     Cross-sample redundancy is then removed with MMseqs2 ``easy-linclust`` at
     ``min_seq_id`` identity and ``min_cov`` coverage of the shorter sequence
@@ -1358,7 +1065,7 @@ def step_cross_sample_consolidation(
 
     Parameters
     ----------
-    sample_data : list of (sample, merged_fa, cobra_fa)
+    sample_data : list of (sample, merged_fa)
         Per-sample tuples produced by the main sample loop.
     out_dir : Path
         Output directory for this step.
@@ -1381,16 +1088,16 @@ def step_cross_sample_consolidation(
     if _checkpoint_exists(done):
         return consolidated
 
-    # ── Per-sample: merge merged_fa + cobra_fa, rename headers ───────────────
+    # ── Per-sample: pool merged_fa ────────────────────────────────────────────
     all_raw = out_dir / "all_samples_raw.fa"
     total_seqs = 0
 
     with open(all_raw, "w") as fout:
-        for sample, merged_fa, cobra_fa in sample_data:
+        for sample, merged_fa in sample_data:
             seen: set[str] = set()
             count = 0
 
-            for fa in [merged_fa, cobra_fa]:
+            for fa in [merged_fa]:
                 if not fa.exists() or fa.stat().st_size == 0:
                     continue
                 with open(fa) as fin:
@@ -1415,7 +1122,7 @@ def step_cross_sample_consolidation(
                         seen.add(header)
                         count += 1
 
-            log.info(f"  {sample}: {count:,} sequences (merged + COBRA) prepared")
+            log.info(f"  {sample}: {count:,} sequences prepared")
             total_seqs += count
 
     log.info(f"  Total across all samples before dedup: {total_seqs:,} sequences")
@@ -1540,23 +1247,9 @@ def _build_parser() -> argparse.ArgumentParser:
     asm.add_argument("--mink", type=int, default=21, metavar="K",
                      help="Minimum k-mer size for assembly  [%(default)s]")
     asm.add_argument("--maxk", type=int, default=141, metavar="K",
-                     help="Maximum k-mer size for assembly (also used by COBRA "
-                          "to determine expected overlap length)  [%(default)s]")
+                     help="Maximum k-mer size for assembly [%(default)s]")
     asm.add_argument("--min-contig-len", type=int, default=500, metavar="BP",
                      help="Minimum contig length after assembly  [%(default)s]")
-
-    # COBRA parameters
-    cb = p.add_argument_group("COBRA (contig extension)")
-    cb.add_argument("--cobra-query", type=Path, metavar="FASTA",
-                    help="Custom query FASTA for COBRA. If omitted, all contigs "
-                         ">= --cobra-min-len are used automatically.")
-    cb.add_argument("--cobra-min-len", type=int, default=2000, metavar="BP",
-                    help="Minimum contig length for automatic COBRA query "
-                         "selection  [%(default)s]")
-    cb.add_argument("--cobra-assembler", default="megahit",
-                    choices=["idba", "megahit", "metaspades"],
-                    help="Assembler hint for COBRA overlap calculation. Use "
-                         "'megahit' (default) for merged assemblies.  [%(default)s]")
 
     # ViralQuest / databases
     vq = p.add_argument_group("ViralQuest / Databases")
@@ -1578,10 +1271,6 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Local BLASTn database path (overrides online BLASTn)")
     vq.add_argument("--blastn-db", metavar="DB", default="nt",
                     help="NCBI nucleotide database for online BLASTn (default: nt)")
-    vq.add_argument("--max-orfs", type=int, default=6, metavar="N",
-                    help="Max largest non-overlapping ORFs per sequence for ViralQuest (default: 6)")
-    vq.add_argument("--no-cap3", dest="cap3", action="store_false", default=True,
-                    help="Disable CAP3 contig assembly within ViralQuest (enabled by default)")
 
     # LLM annotation
     llm = p.add_argument_group("LLM-assisted annotation (ViralQuest)")
@@ -1600,17 +1289,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--skip-steps",
         nargs="*",
         choices=["fastp","host","rnaspades","rnaviral","megahit",
-                 "merge","mapping","coverage","cobra",
+                 "merge",
                  "cross_sample","viralquest"],
         default=[],
         metavar="STEP",
         help="Space-separated list of steps to skip. "
-             "Choices: fastp host rnaspades rnaviral megahit merge mapping coverage cobra "
+             "Choices: fastp host rnaspades rnaviral megahit merge "
              "cross_sample viralquest",
     )
 
     # Cross-sample consolidation parameters
-    cs = p.add_argument_group("Cross-sample consolidation (step 9)")
+    cs = p.add_argument_group("Cross-sample consolidation (step 6)")
     cs.add_argument(
         "--cross-sample-id", type=float, default=0.95, metavar="FLOAT",
         help="Min nucleotide identity for cross-sample MMseqs2 dereplication  [%(default)s]",
@@ -1742,19 +1431,16 @@ def main() -> None:
     Orchestrate the full TAPIR pipeline for all sample pairs in the input
     directory.
 
-    Per-sample steps (1–8):
+    Per-sample steps (1–5):
       1. Quality control           (fastp)
       2. Host removal              (Bowtie2)
       3. rnaSPAdes assembly
       4. MEGAHIT assembly
       5. Cross-assembly dedup      (MMseqs2)
-      6. Read mapping              (Bowtie2 + SAMtools)
-      7. Coverage                  (CoverM / jgi)
-      8. Contig extension          (COBRA)
 
     Global steps (after all samples):
-      9. Cross-sample consolidation (MMseqs2, header renaming)
-     10. Viral annotation           (ViralQuest — one run on consolidated FASTA)
+      6. Cross-sample consolidation (MMseqs2, header renaming)
+      7. Viral annotation           (ViralQuest — one run on consolidated FASTA)
 
     Each step writes a ``.done_*`` sentinel file; re-running the same command
     resumes from the last completed step automatically.
@@ -1779,12 +1465,7 @@ def main() -> None:
     log.info(f"  Log file         : {log_path}")
 
     # ── Tool availability check ───────────────────────────────────────────────
-    required_tools = [
-        "fastp", "bowtie2", "bowtie2-build", "samtools",
-        "spades.py", "megahit", "mmseqs",
-        "cobra-meta", "viralquest",
-    ]
-    _check_tools(required_tools)
+    _check_tools(required_tools("rna", "viralquest" not in args.skip_steps, "viralquest"))
 
     # ── Build host index once (shared across all samples) ────────────────────
     host_idx: Path | None = None
@@ -1802,9 +1483,9 @@ def main() -> None:
     pairs = _find_read_pairs(args.input_dir, args.r1_suffix, args.r2_suffix)
     log.info(f"  Samples detected : {len(pairs)}")
 
-    # ── Per-sample loop (steps 1–8) ───────────────────────────────────────────
-    # sample_data collects (sample, merged_fa, cobra_fa) for cross-sample step.
-    sample_data: list[tuple[str, Path, Path]] = []
+    # ── Per-sample loop (steps 1–5) ───────────────────────────────────────────
+    # sample_data collects (sample, merged_fa) for cross-sample step.
+    sample_data: list[tuple[str, Path]] = []
 
     for r1_raw, r2_raw in pairs:
         sample = r1_raw.name.replace(args.r1_suffix, "").rstrip("_")
@@ -1904,52 +1585,9 @@ def main() -> None:
         if not merged_fa.exists() or merged_fa.stat().st_size == 0:
             log.warning(
                 f"  [SKIP]  {sample}: merged assembly is empty. "
-                "Skipping mapping and COBRA."
+                "Skipping this sample."
             )
             continue
-
-        # Step 6 - Read mapping
-        if "mapping" not in args.skip_steps:
-            bam = step_map_reads(
-                r1_nh, r2_nh,
-                assembly=merged_fa,
-                out_dir=s_out / "06_mapping",
-                threads=args.threads,
-                sample=sample,
-            )
-        else:
-            bam = s_out / "06_mapping" / f"{sample}.sorted.bam"
-            log.info(">>  Read mapping skipped")
-
-        # Step 7 - Coverage
-        if "coverage" not in args.skip_steps:
-            coverage = step_coverage(
-                bam=bam,
-                out_dir=s_out / "07_coverage",
-                sample=sample,
-                threads=args.threads,
-            )
-        else:
-            coverage = s_out / "07_coverage" / f"{sample}_coverage.tsv"
-            log.info(">>  Coverage estimation skipped")
-
-        # Step 8 - COBRA extension
-        if "cobra" not in args.skip_steps:
-            cobra_fa = step_cobra(
-                assembly=merged_fa,
-                query=args.cobra_query,
-                coverage=coverage,
-                bam=bam,
-                out_dir=s_out / "08_cobra",
-                threads=args.threads,
-                assembler_hint=args.cobra_assembler,
-                mink=args.mink,
-                maxk=args.maxk,
-                cobra_min_length=args.cobra_min_len,
-            )
-        else:
-            cobra_fa = s_out / "08_cobra" / "COBRA_extended_all.fa"
-            log.info(">>  COBRA skipped")
 
         # Collect per-sample QC report into final_results/
         step_collect_results(
@@ -1962,18 +1600,17 @@ def main() -> None:
         log.info("")
         log.info(_c(GREEN + BOLD, f"  [OK]  {sample} - per-sample steps complete"))
         log.info(f"    Merged assembly : {merged_fa}")
-        log.info(f"    COBRA extended  : {cobra_fa}")
 
-        sample_data.append((sample, merged_fa, cobra_fa))
+        sample_data.append((sample, merged_fa))
 
-    # ── Step 9: Cross-sample consolidation ───────────────────────────────────
+    # ── Step 6: Cross-sample consolidation ───────────────────────────────────
     log.info("")
     log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-    log.info(_c(BOLD + CYAN, "  Step 9: Cross-sample consolidation"))
+    log.info(_c(BOLD + CYAN, "  Step 6: Cross-sample consolidation"))
     log.info(_c(BOLD + CYAN, f"{'━'*58}"))
 
     if not sample_data:
-        log.warning("No samples produced usable assemblies. Skipping steps 9–10.")
+        log.warning("No samples produced usable assemblies. Skipping steps 6–7.")
     else:
         if "cross_sample" not in args.skip_steps:
             consolidated_fa = step_cross_sample_consolidation(
@@ -1987,10 +1624,10 @@ def main() -> None:
             consolidated_fa = args.output_dir / "09_cross_sample" / "all_samples_consolidated.fasta"
             log.info(">>  Cross-sample consolidation skipped by user (--skip-steps cross_sample)")
 
-        # ── Step 10: ViralQuest (global) ─────────────────────────────────────
+        # ── Step 7: ViralQuest (global) ─────────────────────────────────────
         log.info("")
         log.info(_c(BOLD + CYAN, f"{'━'*58}"))
-        log.info(_c(BOLD + CYAN, "  Step 10: ViralQuest (global)"))
+        log.info(_c(BOLD + CYAN, "  Step 7: ViralQuest (global)"))
         log.info(_c(BOLD + CYAN, f"{'━'*58}"))
 
         vq_sample = "all_samples"
@@ -2016,8 +1653,6 @@ def main() -> None:
                     pfam_hmm=args.pfam_hmm,
                     blastn_local=args.blastn_local,
                     blastn_online_db=args.blastn_db,
-                    max_orfs=args.max_orfs,
-                    cap3=args.cap3,
                     llm_type=args.llm_type,
                     llm_model=args.llm_model,
                     llm_api_key=args.llm_api_key,
