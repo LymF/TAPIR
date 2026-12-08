@@ -447,7 +447,7 @@ Both modes share these options. The right column is the ViralQuest 3.1.0 option 
 | `--kmer K` | ViralQuest default | `--kmer` | k-mer size for the repetitiveness score |
 | `--min-identity X` | ViralQuest default | `--min-identity` | Minimum identity filter |
 | `--min-coverage X` | ViralQuest default | `--min-coverage` | Minimum coverage filter |
-| `--force-viral` | `False` | `--force` | Rerun ViralQuest's cached steps |
+| `--force-viral` | `False` | `--force` | Export all sequences, ignoring ViralQuest's viral confirmation filters |
 
 ### LLM scoring (ViralQuest)
 
@@ -536,7 +536,7 @@ results_srna/
 TAPIR writes a hidden `.done_<step>` sentinel file inside each step's output directory after successful completion. On a re-run the pipeline detects these flags and skips completed steps automatically.
 
 - **Resume** an interrupted run: re-run the same command.
-- **Re-run a step**: delete its `.done_*` file (e.g. `rm results/sample1/05_mmseqs/.done_merge`).
+- **Re-run a step**: delete its `.done_*` file (e.g. `rm results/sample1/05_merge/.done_merge`).
 - **Re-run everything**: delete the output directory.
 
 ---

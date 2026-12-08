@@ -11,45 +11,43 @@
 ║      ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═╝                                      ║
 ║                                                                              ║
 ║   Transcriptome Assembly Pipeline for Identification of RNA viruses         ║
-║   Version 1.1.0                                                              ║
+║   Version 2.0.0                                                              ║
 ║                                                                              ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
 
-TAPIR is a modular end-to-end pipeline for viral discovery from paired-end
-metatranscriptomics short-read data. Starting from raw FASTQ files, TAPIR
-performs quality control, host decontamination, dual-strategy de novo assembly,
-redundancy removal, and taxonomic identification of RNA viruses.
+TAPIR is a modular end-to-end pipeline for viral discovery from
+metatranscriptomics data. It has two modes, selected with --mode.
 
-Assembly strategy
------------------
-TAPIR deliberately combines two complementary assemblers:
-
-  • rnaSPAdes  
-
-  • MEGAHIT    
-
-Contigs from both assemblers are pooled and dereplicated with MMseqs2
-easy-linclust (>=95% nucleotide identity, >=80% coverage of the shorter sequence)
-to yield a non-redundant representative set. This dual-assembly approach
-recovers ~15-30% more unique contigs than any single assembler alone.
-
-
-
-Pipeline steps
---------------
+--mode rna (default): paired-end long-RNA reads
+-----------------------------------------------
+Per sample:
   1.  fastp          - Adapter trimming, quality filtering, PE error correction
   2.  Bowtie2        - Host genome alignment; retain only unmapped read pairs
-  3.  rnaSPAdes      - RNA-aware de novo assembly
+  3a. rnaSPAdes      - RNA-aware de novo assembly
+  3b. SPAdes --rnaviral - RNA-virus-optimised de novo assembly
   4.  MEGAHIT        - Complementary de novo assembly (meta-sensitive)
-  5.  MMseqs2        - Cross-assembly dereplication at 95% ANI
+  5.  MMseqs2        - Pool the assemblers and dereplicate (95% ANI)
+After all samples:
   6.  Cross-sample   - Consolidation and dereplication of all samples
-  7.  ViralQuest     - BLAST + HMM + optional LLM-assisted viral annotation
-  8.  Collect results - QC reports, viral FASTAs, and annotation files aggregated into `final_results/`
+  7.  ViralQuest 3   - One annotation run on the consolidated FASTA; results
+                       are collected into `final_results/`
+
+--mode srna: single-end small-RNA libraries
+-------------------------------------------
+Per library (one at a time):
+  s01 fastp (3' adapter) -> s02 bowtie host removal -> s02b optional bacteria
+  removal -> s03 seqkit size selection (15-35 nt and 20-23 nt) -> s04 four
+  assemblies (VelvetOptimiser, velvet, SPAdes on both read sets) -> s05
+  MMseqs2 merge (redundancy removal only, contigs are not extended) ->
+  ViralQuest 3.
+After all libraries: viralquest-report consolidates the successful ones.
 
 Dependencies (see README for version requirements)
 ---------------------------------------------------
-  fastp, bowtie2, samtools, spades.py (rnaSPAdes), megahit, mmseqs,
-  viralquest, biopython
+  rna:  fastp, bowtie2, samtools, spades.py, megahit, mmseqs
+  srna: fastp, bowtie, seqkit, spades.py, velveth, velvetg,
+        VelvetOptimiser.pl, mmseqs
+  both: viralquest (version 3 or newer), biopython
 
 Python requirement: >= 3.11
 
@@ -1821,7 +1819,8 @@ def _build_parser() -> argparse.ArgumentParser:
     vq.add_argument("--min-coverage", type=float, metavar="X",
                     help="ViralQuest minimum coverage filter")
     vq.add_argument("--force-viral", action="store_true",
-                    help="Pass --force to ViralQuest (rerun its cached steps)")
+                    help="Pass --force to ViralQuest: export all sequences, "
+                         "ignoring its viral confirmation filters")
 
     # LLM annotation
     llm = p.add_argument_group("LLM-assisted scoring (ViralQuest)")

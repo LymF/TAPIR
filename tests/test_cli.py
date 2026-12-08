@@ -30,3 +30,10 @@ def test_required_tools_rna():
     assert tools == tapir.RNA_REQUIRED_TOOLS + ["viralquest"]
     assert "cobra-meta" not in tools and "coverm" not in tools
     assert "viralquest" not in tapir.required_tools("rna", False, "viralquest")
+
+
+def test_force_viral_help_describes_confirmation_filters():
+    action = next(a for a in tapir._build_parser()._actions
+                  if "--force-viral" in a.option_strings)
+    assert "confirmation" in action.help
+    assert "cached" not in action.help
