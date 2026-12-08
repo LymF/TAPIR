@@ -1312,7 +1312,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-# ─── Step 10: Collect key results ────────────────────────────────────────────
+# ─── Step 8: Collect key results ────────────────────────────────────────────
 
 def step_collect_results(
     sample: str,
