@@ -61,13 +61,14 @@ Citation: [Pending publication]
 
 # ── Standard library ──────────────────────────────────────────────────────────
 import argparse
-import csv
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -895,143 +896,208 @@ def step_merge_assemblies(
     return merged
 
 
-# ─── Step 7: Viral identification (ViralQuest) ───────────────────────────────
+# ─── Step 7: Viral identification (ViralQuest 3) ─────────────────────────────
 
-def _restore_contig_headers(original_fasta: Path, viral_fa: Path) -> None:
-    """Replace ViralQuest-assigned IDs (e.g. filename_seq123) with original headers.
+@dataclass
+class VQOptions:
+    """ViralQuest 3 settings gathered from the TAPIR command line."""
+    bin:             str = "viralquest"
+    db_dir:          Path | None = None
+    nr_dmnd:         Path | None = None
+    nr_block_size:   float | None = None
+    nr_index_chunks: int | None = None
+    nr_tmpdir:       Path | None = None
+    blastn_local:    Path | None = None
+    email:           str | None = None
+    blastn_db:       str = "nt"
+    blastn_batch:    int | None = None
+    blastn_timeout:  float | None = None
+    blastn_retries:  int | None = None
+    host_genome:     Path | None = None
+    no_synteny:      bool = False
+    skip_seq_quality: bool = False
+    kmer:            int | None = None
+    min_identity:    float | None = None
+    min_coverage:    float | None = None
+    force:           bool = False
+    llm_type:        str | None = None
+    llm_model:       str | None = None
+    llm_tokens:      str | None = None
+    llm_api_key:     str | None = None
 
-    ViralQuest renames input sequences internally. This function rebuilds the
-    mapping from sequence content (hash) to original header and rewrites viral_fa
-    in-place so downstream files carry sample provenance.
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> "VQOptions":
+        """Build options from parsed TAPIR arguments.
+
+        ``--host-genome`` doubles as the EVE-screening genome unless
+        ``--no-eve-screen`` is given.
+        """
+        return cls(
+            bin=args.viralquest_bin,
+            db_dir=args.vq_db_dir,
+            nr_dmnd=args.nr_dmnd,
+            nr_block_size=args.nr_block_size,
+            nr_index_chunks=args.nr_index_chunks,
+            nr_tmpdir=args.nr_tmpdir,
+            blastn_local=args.blastn_local,
+            email=args.email,
+            blastn_db=args.blastn_db,
+            blastn_batch=args.blastn_batch,
+            blastn_timeout=args.blastn_timeout,
+            blastn_retries=args.blastn_retries,
+            host_genome=None if args.no_eve_screen else args.host_genome,
+            no_synteny=args.no_synteny,
+            skip_seq_quality=args.skip_seq_quality,
+            kmer=args.kmer,
+            min_identity=args.min_identity,
+            min_coverage=args.min_coverage,
+            force=args.force_viral,
+            llm_type=args.llm_type,
+            llm_model=args.llm_model,
+            llm_tokens=args.llm_tokens,
+            llm_api_key=args.llm_api_key,
+        )
+
+
+_VQ_INSTALL_HINT = "See the ViralQuest 3 installation section of the TAPIR README."
+
+
+def get_viralquest_version(binary: str) -> tuple[int, int, int]:
+    """Return the ViralQuest version as (major, minor, patch).
+
+    Exits with a message pointing to the README install section if the binary
+    cannot be run, prints an unparsable version, or is older than 3.0.
     """
-    seq_to_id: dict[str, str] = {}
-    for rec in SeqIO.parse(original_fasta, "fasta"):
-        seq_to_id[str(rec.seq).upper()] = rec.id
+    try:
+        res = subprocess.run([binary, "-v"], capture_output=True, text=True)
+    except OSError as exc:
+        sys.exit(f"ViralQuest executable '{binary}' could not be run ({exc}). {_VQ_INSTALL_HINT}")
+    m = re.search(r"v(\d+)\.(\d+)\.(\d+)", (res.stdout or "") + (res.stderr or ""))
+    if not m:
+        sys.exit(f"Could not read the ViralQuest version from '{binary} -v'. {_VQ_INSTALL_HINT}")
+    version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if version[0] < 3:
+        sys.exit(
+            f"TAPIR 2 needs ViralQuest >= 3.0 (found {'.'.join(map(str, version))}). "
+            + _VQ_INSTALL_HINT
+        )
+    return version
 
-    tmp = viral_fa.with_suffix(".tmp")
-    remapped = 0
-    with open(tmp, "w") as fout:
-        for rec in SeqIO.parse(viral_fa, "fasta"):
-            orig_id = seq_to_id.get(str(rec.seq).upper())
-            if orig_id:
-                rec.id = orig_id
-                rec.description = ""
-                remapped += 1
-            SeqIO.write(rec, fout, "fasta")
-    tmp.replace(viral_fa)
-    log.debug(f"  Restored {remapped}/{_count_sequences(viral_fa)} contig headers from original FASTA")
+
+def build_viralquest_cmd(
+    opts: VQOptions,
+    contigs: Path,
+    outdir: Path,
+    threads: int,
+    version: tuple[int, int, int],
+) -> list[str]:
+    """Build the ViralQuest 3 command line (pure function, no side effects).
+
+    A local BLASTn database wins over online BLASTn; with neither, ViralQuest
+    runs without BLASTn.  ``--host-genome`` is passed only to ViralQuest >= 3.1.
+    LLM flags are passed only when provider, model and token mode are all set.
+    """
+    cmd: list[str] = [
+        opts.bin,
+        "-in", str(contigs.resolve()),
+        "-out", str(outdir.resolve()),
+        "-cpu", str(threads),
+    ]
+    if opts.db_dir:
+        cmd += ["--db-dir", str(opts.db_dir.resolve())]
+    if opts.nr_dmnd:
+        cmd += ["-nr", str(opts.nr_dmnd.resolve())]
+    if opts.nr_block_size is not None:
+        cmd += ["--nr-block-size", str(opts.nr_block_size)]
+    if opts.nr_index_chunks is not None:
+        cmd += ["--nr-index-chunks", str(opts.nr_index_chunks)]
+    if opts.nr_tmpdir:
+        cmd += ["--nr-tmpdir", str(opts.nr_tmpdir.resolve())]
+
+    if opts.blastn_local:
+        cmd += ["-n", str(opts.blastn_local.resolve())]
+    elif opts.email:
+        cmd += ["--blastn-online", opts.email, "--blastn-online-db", opts.blastn_db]
+        if opts.blastn_batch is not None:
+            cmd += ["--blastn-online-batch", str(opts.blastn_batch)]
+        if opts.blastn_timeout is not None:
+            cmd += ["--blastn-online-timeout", str(opts.blastn_timeout)]
+        if opts.blastn_retries is not None:
+            cmd += ["--blastn-online-retries", str(opts.blastn_retries)]
+
+    if opts.host_genome and version >= (3, 1, 0):
+        cmd += ["--host-genome", str(opts.host_genome.resolve())]
+    if opts.no_synteny:
+        cmd.append("--no-synteny")
+    if opts.skip_seq_quality:
+        cmd.append("--skip-seq-quality")
+    if opts.kmer is not None:
+        cmd += ["--kmer", str(opts.kmer)]
+    if opts.min_identity is not None:
+        cmd += ["--min-identity", str(opts.min_identity)]
+    if opts.min_coverage is not None:
+        cmd += ["--min-coverage", str(opts.min_coverage)]
+    if opts.force:
+        cmd.append("--force")
+
+    if opts.llm_type and opts.llm_model and opts.llm_tokens:
+        cmd += ["--model-type", opts.llm_type, "--model-name", opts.llm_model,
+                "--llm-tokens", opts.llm_tokens]
+        if opts.llm_api_key:
+            cmd += ["--api-key", opts.llm_api_key]
+    return cmd
 
 
 def step_viralquest(
     contigs: Path,
     out_dir: Path,
     threads: int,
-    email: str,
-    sample: str,
-    nr_dmnd:        Path | None = None,
-    viral_dmnd:     Path | None = None,
-    rvdb_hmm:       Path | None = None,
-    eggnog_hmm:     Path | None = None,
-    vfam_hmm:       Path | None = None,
-    pfam_hmm:       Path | None = None,
-    blastn_local:   Path | None = None,
-    blastn_online_db: str = "nt",
-    llm_type:       str  | None = None,
-    llm_model:      str  | None = None,
-    llm_api_key:    str  | None = None,
+    opts: VQOptions,
+    version: tuple[int, int, int],
 ) -> Path:
     """
-    Identify and annotate viral sequences with ViralQuest.
+    Identify and annotate viral sequences with ViralQuest 3.
 
-    ViralQuest integrates multiple evidence layers:
-      - BLASTn (online NCBI) against the nucleotide database
-      - DIAMOND BLASTx against nr and/or a RefSeq viral protein database
-      - Profile HMM searches (RVDB, eggNOG, Vfam, Pfam)
-      - Optional LLM-assisted summary using ICTV and ViralZone metadata
-
-    At minimum, TAPIR requires the ``--email`` argument for online BLASTn.
-    Providing at least one protein database (``--nr-dmnd`` or ``--viral-dmnd``)
-    and one HMM file substantially improves detection sensitivity.
+    ViralQuest runs BLASTn (local or online), DIAMOND BLASTx, profile HMM
+    searches, and optional EVE screening and LLM scoring.  It keeps the input
+    contig names.  Outputs land in ``out_dir``: ``fastas/<stem>_viral_contigs.fasta``
+    and ``<stem>_viralquest.{html,json,xlsx,sqlite}``.
 
     Parameters
     ----------
     contigs : Path
-        Input FASTA of candidate viral contigs (consolidated assembly).
+        Input FASTA (consolidated assembly).
     out_dir : Path
-        Working directory for ViralQuest; all output subdirectories are
-        created here.
+        ViralQuest output directory (also the working directory).
     threads : int
         Number of CPU threads.
-    email : str
-        Valid email address for NCBI Entrez API usage (required by BLASTn).
-    sample : str
-        Sample identifier; used as the ViralQuest ``-out`` prefix.
-    nr_dmnd : Path | None
-        DIAMOND-formatted NCBI nr database.
-    viral_dmnd : Path | None
-        DIAMOND-formatted RefSeq viral protein database.
-    rvdb_hmm, eggnog_hmm, vfam_hmm, pfam_hmm : Path | None
-        Profile HMM files for viral protein annotation.
-    llm_type : str | None
-        LLM provider: ``"ollama"``, ``"openai"``, ``"anthropic"``, or
-        ``"google"``.  Required together with ``llm_model``.
-    llm_model : str | None
-        Model identifier (e.g. ``"gemini-2.0-flash"``, ``"qwen3:8b"``).
-    llm_api_key : str | None
-        API key for cloud-hosted LLMs.
+    opts : VQOptions
+        ViralQuest settings.
+    version : tuple[int, int, int]
+        ViralQuest version, from :func:`get_viralquest_version`.
 
     Returns
     -------
     Path
-        Path to the final viral sequence FASTA produced by ViralQuest.
+        Path to the viral contigs FASTA written by ViralQuest.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     done     = out_dir / ".done_viralquest"
-    # ViralQuest creates {out_dir}/{sample}/{contigs.name}_{type} — not OUTPUT_{sample}
-    viral_fa = out_dir / sample / f"{contigs.stem}_viral.fa"
+    viral_fa = out_dir / "fastas" / f"{contigs.stem}_viral_contigs.fasta"
 
     if _checkpoint_exists(done):
         return viral_fa
 
-    cmd: list[str | Path] = [
-        "viralquest",
-        "-in",  contigs.resolve(),
-        "-out", sample,
-        "-cpu", threads,
-        "--blastn_online",   email,
-        "--blastn_onlineDB", blastn_online_db,
-    ]
-    if blastn_local:
-        cmd += ["-n", blastn_local.resolve()]
+    if not opts.blastn_local and not opts.email:
+        log.warning("Neither --blastn-local nor --email given: ViralQuest runs without BLASTn.")
 
-    # ── Optional databases and HMM files ─────────────────────────────────────
-    # Resolve to absolute paths — ViralQuest runs in out_dir, not the launch dir
-    if viral_dmnd:
-        cmd += ["-ref",              viral_dmnd.resolve()]
-    if nr_dmnd:
-        cmd += ["--diamond_blastx",  nr_dmnd.resolve()]
-    if rvdb_hmm:
-        cmd += ["-rvdb",             rvdb_hmm.resolve()]
-    if eggnog_hmm:
-        cmd += ["-eggnog",           eggnog_hmm.resolve()]
-    if vfam_hmm:
-        cmd += ["-vfam",             vfam_hmm.resolve()]
-    if pfam_hmm:
-        cmd += ["-pfam",             pfam_hmm.resolve()]
-
-    # ── Optional LLM summary ──────────────────────────────────────────────────
-    if llm_type and llm_model:
-        cmd += ["--model-type", llm_type, "--model-name", llm_model]
-        if llm_api_key:
-            cmd += ["--api-key", llm_api_key]
-
+    cmd = build_viralquest_cmd(opts, contigs, out_dir, threads, version)
     _run(cmd, step="ViralQuest", cwd=out_dir)
     _mark_done(done)
 
     if viral_fa.exists():
         n = _count_sequences(viral_fa)
         log.info(_c(GREEN + BOLD, f"  ViralQuest identified {n:,} viral sequences"))
-        _restore_contig_headers(contigs, viral_fa)
     else:
         log.warning(
             f"ViralQuest output not found at expected path: {viral_fa}\n"
@@ -1097,10 +1163,8 @@ def step_cross_sample_consolidation(
             seen: set[str] = set()
             count = 0
 
-            for fa in [merged_fa]:
-                if not fa.exists() or fa.stat().st_size == 0:
-                    continue
-                with open(fa) as fin:
+            if merged_fa.exists() and merged_fa.stat().st_size > 0:
+                with open(merged_fa) as fin:
                     header: str | None = None
                     seq_lines: list[str] = []
                     for line in fin:
@@ -1194,17 +1258,14 @@ def _build_parser() -> argparse.ArgumentParser:
         --host-genome /refs/host.fa \\
         -t 32 --ram 128 --email me@uni.edu
 
-━━━ Full run with all databases and LLM annotation ━━━━━━━━━━━━━
+━━━ Full run with local databases and LLM scoring ━━━━━━━━━━━━━
   tapir -i /data/reads -o /results \\
         --host-genome /refs/host.fa \\
-        -t 64 --ram 256 --email me@uni.edu \\
+        -t 64 --ram 256 \\
+        --vq-db-dir  /dbs/viralquest \\
         --nr-dmnd    /dbs/nr.dmnd \\
-        --viral-dmnd /dbs/viralDB.dmnd \\
-        --rvdb-hmm   /dbs/hmms/U-RVDBv29.0-prot.hmm \\
-        --eggnog-hmm /dbs/hmms/eggNOG.hmm \\
-        --vfam-hmm   /dbs/hmms/Vfam228.hmm \\
-        --pfam-hmm   /dbs/hmms/Pfam-A.hmm \\
-        --llm-type google --llm-model gemini-2.0-flash \\
+        --blastn-local /dbs/nt/nt \\
+        --llm-type google --llm-model gemini-2.0-flash --llm-tokens low \\
         --llm-api-key $GEMINI_KEY
 
 ━━━ Resume an interrupted run ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1251,35 +1312,60 @@ def _build_parser() -> argparse.ArgumentParser:
     asm.add_argument("--min-contig-len", type=int, default=500, metavar="BP",
                      help="Minimum contig length after assembly  [%(default)s]")
 
-    # ViralQuest / databases
-    vq = p.add_argument_group("ViralQuest / Databases")
-    vq.add_argument("--email", required=True, metavar="EMAIL",
-                    help="Email address for NCBI online BLASTn (required)")
-    vq.add_argument("--nr-dmnd",    type=Path, metavar="PATH",
+    # ViralQuest 3
+    vq = p.add_argument_group("ViralQuest 3 / Databases")
+    vq.add_argument("--viralquest-bin", default="viralquest", metavar="PATH",
+                    help="ViralQuest executable; version 3 or newer  [%(default)s]")
+    vq.add_argument("--vq-db-dir", type=Path, metavar="DIR",
+                    help="Directory with the five ViralQuest database files "
+                         "(default: ViralQuest's own data/ folder)")
+    vq.add_argument("--nr-dmnd", type=Path, metavar="PATH",
                     help="DIAMOND-formatted NCBI nr database (.dmnd)")
-    vq.add_argument("--viral-dmnd", type=Path, metavar="PATH",
-                    help="DIAMOND-formatted RefSeq viral protein database (.dmnd)")
-    vq.add_argument("--rvdb-hmm",   type=Path, metavar="PATH",
-                    help="RVDB protein HMM file")
-    vq.add_argument("--eggnog-hmm", type=Path, metavar="PATH",
-                    help="eggNOG viral HMM file")
-    vq.add_argument("--vfam-hmm",   type=Path, metavar="PATH",
-                    help="Vfam viral protein HMM file")
-    vq.add_argument("--pfam-hmm",   type=Path, metavar="PATH",
-                    help="Pfam-A HMM file")
+    vq.add_argument("--nr-block-size", type=float, metavar="N",
+                    help="DIAMOND --block-size for the nr search (GB of RAM per pass)")
+    vq.add_argument("--nr-index-chunks", type=int, metavar="N",
+                    help="DIAMOND --index-chunks for the nr search")
+    vq.add_argument("--nr-tmpdir", type=Path, metavar="DIR",
+                    help="Temporary directory for the DIAMOND nr search")
     vq.add_argument("--blastn-local", type=Path, metavar="PATH",
-                    help="Local BLASTn database path (overrides online BLASTn)")
+                    help="Local BLASTn database (takes precedence over --email)")
+    vq.add_argument("--email", metavar="ADDRESS",
+                    help="Contact address for NCBI online BLASTn (optional; with "
+                         "neither --blastn-local nor --email, ViralQuest runs "
+                         "without BLASTn)")
     vq.add_argument("--blastn-db", metavar="DB", default="nt",
-                    help="NCBI nucleotide database for online BLASTn (default: nt)")
+                    help="NCBI nucleotide database for online BLASTn  [%(default)s]")
+    vq.add_argument("--blastn-batch", type=int, metavar="N",
+                    help="Sequences per online BLASTn search")
+    vq.add_argument("--blastn-timeout", type=float, metavar="MIN",
+                    help="Minutes one online BLASTn search may take before resubmission")
+    vq.add_argument("--blastn-retries", type=int, metavar="N",
+                    help="Resubmissions of a timed-out online BLASTn search")
+    vq.add_argument("--no-eve-screen", action="store_true",
+                    help="Do not pass --host-genome to ViralQuest for EVE screening")
+    vq.add_argument("--no-synteny", action="store_true",
+                    help="Skip the ViralQuest synteny module")
+    vq.add_argument("--skip-seq-quality", action="store_true",
+                    help="Skip the ViralQuest sequence-quality module")
+    vq.add_argument("--kmer", type=int, metavar="K",
+                    help="k-mer size for the ViralQuest repetitiveness score")
+    vq.add_argument("--min-identity", type=float, metavar="X",
+                    help="ViralQuest minimum identity filter")
+    vq.add_argument("--min-coverage", type=float, metavar="X",
+                    help="ViralQuest minimum coverage filter")
+    vq.add_argument("--force-viral", action="store_true",
+                    help="Pass --force to ViralQuest (rerun its cached steps)")
 
     # LLM annotation
-    llm = p.add_argument_group("LLM-assisted annotation (ViralQuest)")
+    llm = p.add_argument_group("LLM-assisted scoring (ViralQuest)")
     llm.add_argument("--llm-type",
                      choices=["ollama", "openai", "anthropic", "google"],
                      metavar="TYPE",
                      help="LLM provider: ollama | openai | anthropic | google")
     llm.add_argument("--llm-model", metavar="MODEL",
                      help="Model name (e.g. 'gemini-2.0-flash', 'qwen3:8b')")
+    llm.add_argument("--llm-tokens", choices=["high", "low"],
+                     help="Token usage: high (all hits) or low (best hits only)")
     llm.add_argument("--llm-api-key", metavar="KEY",
                      help="API key for cloud LLMs (openai / anthropic / google)")
 
@@ -1322,7 +1408,7 @@ def step_collect_results(
     """
     Copy per-sample QC reports into the shared results directory.
 
-    ViralQuest now runs once on the consolidated multi-sample FASTA (step 10),
+    ViralQuest now runs once on the consolidated multi-sample FASTA (step 7),
     so only the fastp HTML report is collected here.  ViralQuest outputs are
     collected separately after the global ViralQuest step.
 
@@ -1365,61 +1451,44 @@ def step_collect_results(
     return global_results_dir
 
 
-def _csv_to_tsv(src: Path, dst: Path) -> None:
-    """Convert a comma-separated file to tab-separated."""
-    with open(src, newline="") as fin, open(dst, "w", newline="") as fout:
-        writer = csv.writer(fout, delimiter="\t")
-        for row in csv.reader(fin):
-            writer.writerow(row)
+def collect_viralquest_outputs(
+    vq_dir: Path,
+    contigs_stem: str,
+    name: str,
+    dest: Path,
+) -> int:
+    """Copy ViralQuest 3 outputs into ``dest`` under a chosen name.
 
-
-def _collect_global_viralquest_results(
-    vq_sample: str,
-    vq_out_dir: Path,
-    global_results_dir: Path,
-    contigs_name: str,
-) -> None:
-    """Copy global ViralQuest outputs into the shared results directory."""
-    global_results_dir.mkdir(parents=True, exist_ok=True)
-    vq_output = vq_out_dir / vq_sample
-    prefix = Path(contigs_name).stem  # e.g. "all_samples_consolidated"
-
-    copy_targets: list[tuple[Path, str]] = [
-        (vq_output / f"{prefix}_viral.fa",           f"{vq_sample}_viral.fa"),
-        (vq_output / f"{prefix}_bestSeqs.json",      f"{vq_sample}_bestSeqs.json"),
-        (vq_output / f"{prefix}_visualization.html", f"{vq_sample}_visualization.html"),
+    Copies ``fastas/<stem>_viral_contigs.fasta`` as ``<name>_viral_contigs.fasta``
+    and ``<stem>_viralquest.{html,json,xlsx,sqlite}`` as ``<name>_viralquest.<ext>``.
+    Returns the number of files copied; missing files are logged as warnings.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    targets: list[tuple[Path, str]] = [
+        (vq_dir / "fastas" / f"{contigs_stem}_viral_contigs.fasta",
+         f"{name}_viral_contigs.fasta"),
+    ] + [
+        (vq_dir / f"{contigs_stem}_viralquest.{ext}", f"{name}_viralquest.{ext}")
+        for ext in ("html", "json", "xlsx", "sqlite")
     ]
-    csv_src = vq_output / f"{prefix}_viral-BLAST.csv"
-    tsv_dst = global_results_dir / f"{vq_sample}_viral-BLAST.tsv"
 
-    copied, missing_count = 0, 0
-    for file_src, dst_name in copy_targets:
-        dst = global_results_dir / dst_name
-        if file_src.exists():
-            shutil.copy2(file_src, dst)
-            log.debug(f"  Collected: {file_src.name} -> {dst}")
+    copied, missing = 0, 0
+    for src, dst_name in targets:
+        if src.exists():
+            shutil.copy2(src, dest / dst_name)
+            log.debug(f"  Collected: {src.name} -> {dest / dst_name}")
             copied += 1
         else:
-            log.warning(f"  ViralQuest result not found, skipping: {file_src}")
-            missing_count += 1
+            log.warning(f"  ViralQuest result not found, skipping: {src}")
+            missing += 1
 
-    if csv_src.exists():
-        _csv_to_tsv(csv_src, tsv_dst)
-        log.debug(f"  Converted: {csv_src.name} -> {tsv_dst.name}")
-        copied += 1
-    else:
-        log.warning(f"  ViralQuest result not found, skipping: {csv_src}")
-        missing_count += 1
-
-    log.info(
-        _c(GREEN, f"  [OK]  ViralQuest results collected: "
-                  f"{copied} file(s) -> {global_results_dir}")
-    )
-    if missing_count:
+    log.info(_c(GREEN, f"  [OK]  ViralQuest results collected: {copied} file(s) -> {dest}"))
+    if missing:
         log.warning(
-            f"  {missing_count} ViralQuest output file(s) missing. "
-            "Check the step 10 log for errors."
+            f"  {missing} ViralQuest output file(s) missing. "
+            "Check the ViralQuest step (step 7) log for errors."
         )
+    return copied
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1465,7 +1534,10 @@ def main() -> None:
     log.info(f"  Log file         : {log_path}")
 
     # ── Tool availability check ───────────────────────────────────────────────
-    _check_tools(required_tools("rna", "viralquest" not in args.skip_steps, "viralquest"))
+    run_vq = "viralquest" not in args.skip_steps
+    _check_tools(required_tools("rna", run_vq, args.viralquest_bin))
+    vq_opts = VQOptions.from_args(args)
+    vq_version = get_viralquest_version(args.viralquest_bin) if run_vq else (0, 0, 0)
 
     # ── Build host index once (shared across all samples) ────────────────────
     host_idx: Path | None = None
@@ -1643,25 +1715,14 @@ def main() -> None:
                     contigs=consolidated_fa,
                     out_dir=vq_out_dir,
                     threads=args.threads,
-                    email=args.email,
-                    sample=vq_sample,
-                    nr_dmnd=args.nr_dmnd,
-                    viral_dmnd=args.viral_dmnd,
-                    rvdb_hmm=args.rvdb_hmm,
-                    eggnog_hmm=args.eggnog_hmm,
-                    vfam_hmm=args.vfam_hmm,
-                    pfam_hmm=args.pfam_hmm,
-                    blastn_local=args.blastn_local,
-                    blastn_online_db=args.blastn_db,
-                    llm_type=args.llm_type,
-                    llm_model=args.llm_model,
-                    llm_api_key=args.llm_api_key,
+                    opts=vq_opts,
+                    version=vq_version,
                 )
-                _collect_global_viralquest_results(
-                    vq_sample=vq_sample,
-                    vq_out_dir=vq_out_dir,
-                    global_results_dir=final_results_dir,
-                    contigs_name=consolidated_fa.name,
+                collect_viralquest_outputs(
+                    vq_dir=vq_out_dir,
+                    contigs_stem=consolidated_fa.stem,
+                    name=vq_sample,
+                    dest=final_results_dir,
                 )
                 log.info(f"    Consolidated FASTA : {consolidated_fa}")
                 if viral_fa.exists():
