@@ -1702,6 +1702,13 @@ def step_srna_merge(
 # ARGUMENT PARSER
 # ══════════════════════════════════════════════════════════════════════════════
 
+RNA_STEPS: tuple[str, ...] = ("fastp", "host", "rnaspades", "rnaviral",
+                              "megahit", "merge", "cross_sample", "viralquest")
+SRNA_STEPS: tuple[str, ...] = ("fastp", "host", "bacteria", "assembly",
+                               "merge", "viralquest", "report")
+SKIP_STEP_CHOICES: list[str] = list(dict.fromkeys(RNA_STEPS + SRNA_STEPS))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build and return the TAPIR command-line argument parser."""
 
@@ -1834,15 +1841,49 @@ def _build_parser() -> argparse.ArgumentParser:
     ctrl.add_argument(
         "--skip-steps",
         nargs="*",
-        choices=["fastp","host","rnaspades","rnaviral","megahit",
-                 "merge",
-                 "cross_sample","viralquest"],
+        choices=SKIP_STEP_CHOICES,
         default=[],
         metavar="STEP",
         help="Space-separated list of steps to skip. "
-             "Choices: fastp host rnaspades rnaviral megahit merge "
-             "cross_sample viralquest",
+             "rna mode: " + " ".join(RNA_STEPS) + ". "
+             "srna mode: " + " ".join(SRNA_STEPS),
     )
+    ctrl.add_argument(
+        "--mode", choices=["rna", "srna"], default="rna",
+        help="rna: paired-end long RNA-seq; srna: single-end small-RNA-seq  "
+             "[%(default)s]",
+    )
+
+    # sRNA mode
+    sr = p.add_argument_group("sRNA mode (--mode srna)")
+    sr.add_argument("--adapter", metavar="SEQ",
+                    help="3' adapter sequence (required in srna mode unless "
+                         "--no-adapter-trim)")
+    sr.add_argument("--no-adapter-trim", action="store_true",
+                    help="Reads already have the adapter removed; do not trim")
+    sr.add_argument("--srna-suffix", default=".fastq.gz", metavar="SUFFIX",
+                    help="Single-end FASTQ filename suffix  [%(default)s]")
+    sr.add_argument("--srna-min", type=int, default=15, metavar="NT",
+                    help="Minimum read length kept by fastp  [%(default)s]")
+    sr.add_argument("--srna-max", type=int, default=35, metavar="NT",
+                    help="Maximum read length kept by fastp / general assembly "
+                         "reads  [%(default)s]")
+    sr.add_argument("--si-min", type=int, default=20, metavar="NT",
+                    help="Minimum siRNA read length  [%(default)s]")
+    sr.add_argument("--si-max", type=int, default=23, metavar="NT",
+                    help="Maximum siRNA read length  [%(default)s]")
+    sr.add_argument("--bacteria-index", metavar="PREFIX",
+                    help="Existing bowtie (v1) index prefix of bacterial "
+                         "genomes to remove reads against (optional)")
+    sr.add_argument("--srna-min-contig", type=int, default=200, metavar="BP",
+                    help="Minimum contig length kept after sRNA assembly  "
+                         "[%(default)s]")
+    sr.add_argument("--srna-merge-id", type=float, default=0.95, metavar="FLOAT",
+                    help="MMseqs2 identity for merging sRNA assemblies  "
+                         "[%(default)s]")
+    sr.add_argument("--srna-merge-cov", type=float, default=0.9, metavar="FLOAT",
+                    help="MMseqs2 coverage for merging sRNA assemblies  "
+                         "[%(default)s]")
 
     # Cross-sample consolidation parameters
     cs = p.add_argument_group("Cross-sample consolidation (step 6)")
@@ -1955,7 +1996,92 @@ def collect_viralquest_outputs(
 # MAIN ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
 
-def main() -> None:
+def _init_run(args: argparse.Namespace) -> tuple[Path, Path]:
+    """Create output directories, start logging; return (log_path, final_results)."""
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    log_path = args.output_dir / "tapir.log"
+    global log
+    log = _setup_logging(log_path)
+
+    final_results_dir = args.output_dir / "final_results"
+    final_results_dir.mkdir(parents=True, exist_ok=True)
+
+    log.info(f"TAPIR v{__version__} - pipeline started ({args.mode} mode)")
+    log.info(f"  Output directory : {args.output_dir}")
+    log.info(f"  Final results    : {final_results_dir}")
+    log.info(f"  Threads          : {args.threads}")
+    log.info(f"  RAM              : {args.ram} GB")
+    log.info(f"  Log file         : {log_path}")
+    return log_path, final_results_dir
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    """Check cross-argument rules; exit with a parser error on violations."""
+    parser = _build_parser()
+    if args.mode == "srna":
+        if not args.adapter and not args.no_adapter_trim:
+            parser.error("--mode srna needs --adapter SEQ (3' adapter) or "
+                         "--no-adapter-trim if the reads are already trimmed")
+        if args.adapter and args.no_adapter_trim:
+            parser.error("--adapter and --no-adapter-trim are mutually exclusive")
+        valid = SRNA_STEPS
+    else:
+        if args.adapter or args.no_adapter_trim:
+            parser.error("--adapter / --no-adapter-trim only apply to --mode srna")
+        valid = RNA_STEPS
+    bad = [s for s in args.skip_steps if s not in valid]
+    if bad:
+        parser.error(f"--skip-steps {' '.join(bad)} not valid in {args.mode} "
+                     f"mode (valid: {' '.join(valid)})")
+    if (not args.host_genome and not args.skip_host_removal
+            and "host" not in args.skip_steps):
+        parser.error("--host-genome is required unless --skip-host-removal "
+                     "is set")
+
+
+def find_srna_reads(input_dir: Path, suffix: str) -> list[tuple[str, Path]]:
+    """Return sorted ``(sample, path)`` for single-end files ending in ``suffix``."""
+    found = sorted(
+        (f.name[: -len(suffix)], f)
+        for f in Path(input_dir).iterdir()
+        if f.is_file() and f.name.endswith(suffix) and len(f.name) > len(suffix)
+    )
+    if not found:
+        sys.exit(f"No files ending in '{suffix}' found in {input_dir}")
+    return found
+
+
+def viralquest_report_bin(vq_bin: str) -> str:
+    """Derive the ``viralquest-report`` executable from the ViralQuest one.
+
+    ``<dir>/viralquest`` becomes ``<dir>/viralquest-report``; a bare name
+    stays bare.
+    """
+    return vq_bin + "-report"
+
+
+def step_viralquest_report(
+    results_dir: Path,
+    out_dir: Path,
+    name: str,
+    opts: VQOptions,
+    threads: int,
+) -> None:
+    """Consolidate per-sample ViralQuest results with ``viralquest-report``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        viralquest_report_bin(opts.bin),
+        "-in", str(results_dir.resolve()),
+        "-out", str(out_dir.resolve()),
+        "-n", name,
+        "-cpu", str(threads),
+    ]
+    if opts.email:
+        cmd += ["--email", opts.email]
+    _run(cmd, step="viralquest-report")
+
+
+def run_rna(args: argparse.Namespace) -> None:
     """
     Orchestrate the full TAPIR pipeline for all sample pairs in the input
     directory.
@@ -1974,24 +2100,7 @@ def main() -> None:
     Each step writes a ``.done_*`` sentinel file; re-running the same command
     resumes from the last completed step automatically.
     """
-    _banner()
-    args = _build_parser().parse_args()
-
-    # ── Initialise output directories and logging ─────────────────────────────
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    log_path = args.output_dir / "tapir.log"
-    global log
-    log = _setup_logging(log_path)
-
-    final_results_dir = args.output_dir / "final_results"
-    final_results_dir.mkdir(parents=True, exist_ok=True)
-
-    log.info(f"TAPIR v{__version__} - pipeline started")
-    log.info(f"  Output directory : {args.output_dir}")
-    log.info(f"  Final results    : {final_results_dir}")
-    log.info(f"  Threads          : {args.threads}")
-    log.info(f"  RAM              : {args.ram} GB")
-    log.info(f"  Log file         : {log_path}")
+    log_path, final_results_dir = _init_run(args)
 
     # ── Tool availability check ───────────────────────────────────────────────
     run_vq = "viralquest" not in args.skip_steps
@@ -2201,6 +2310,141 @@ def main() -> None:
     log.info(_c(BOLD + CYAN, "═" * 58))
     log.info(f"  Full log      : {log_path}")
     log.info(f"  Final results : {final_results_dir}")
+
+
+def _srna_has_data(fa: Path, sample: str, what: str) -> bool:
+    """Return False (with a skip warning) when ``fa`` has no records."""
+    if fasta_is_empty(fa):
+        log.warning(f"  [SKIP]  {sample}: nothing left after {what}. "
+                    "Skipping this sample.")
+        return False
+    return True
+
+
+def run_srna(args: argparse.Namespace) -> None:
+    """Run the small-RNA pipeline on every single-end FASTQ in the input dir.
+
+    Per sample: fastp -> host removal -> bacteria removal -> size selection ->
+    four assemblies -> MMseqs2 merge -> ViralQuest.  A sample that runs out of
+    reads or contigs is skipped with a warning.  With two or more ViralQuest
+    results, ``viralquest-report`` builds a consolidated report.
+    """
+    log_path, final_results_dir = _init_run(args)
+
+    run_vq = "viralquest" not in args.skip_steps
+    vq_opts = VQOptions.from_args(args)
+    _check_tools(required_tools("srna", run_vq, vq_opts.bin))
+    vq_version = get_viralquest_version(vq_opts.bin) if run_vq else (0, 0, 0)
+
+    use_host = not args.skip_host_removal and "host" not in args.skip_steps
+    host_idx: Path | None = None
+    if use_host:
+        host_idx = build_bowtie_index(
+            args.host_genome, args.output_dir / "host_index", args.threads)
+    use_bact = bool(args.bacteria_index) and "bacteria" not in args.skip_steps
+    adapter = None if args.no_adapter_trim else args.adapter
+
+    samples = find_srna_reads(args.input_dir, args.srna_suffix)
+    log.info(f"  Samples detected : {len(samples)}")
+    vq_root = final_results_dir / "viralquest"
+
+    for sample, reads in samples:
+        s_out = args.output_dir / sample
+        log.info("")
+        log.info(_c(BOLD + MAGENTA, f"{'━'*58}"))
+        log.info(_c(BOLD + MAGENTA, f"  Sample: {sample}"))
+        log.info(_c(BOLD + MAGENTA, f"{'━'*58}"))
+
+        if "fastp" not in args.skip_steps:
+            cur = step_fastp_srna(
+                reads, s_out / "s01_fastp", args.threads, sample,
+                adapter, args.srna_min, args.srna_max)
+        else:
+            cur = s_out / "s01_fastp" / f"{sample}.clean.fa"
+            log.info(">>  fastp skipped by user")
+        if not _srna_has_data(cur, sample, "fastp"):
+            continue
+
+        if use_host:
+            cur = step_remove_reference_srna(
+                cur, host_idx, s_out / "s02_host", args.threads, sample, "host")
+            if not _srna_has_data(cur, sample, "host removal"):
+                continue
+        else:
+            log.info(">>  Host removal skipped")
+        if use_bact:
+            cur = step_remove_reference_srna(
+                cur, Path(args.bacteria_index), s_out / "s02b_bacteria",
+                args.threads, sample, "bacteria")
+            if not _srna_has_data(cur, sample, "bacteria removal"):
+                continue
+
+        general, sirna = step_size_select(
+            cur, s_out / "s03_size", sample,
+            (args.srna_min, args.srna_max), (args.si_min, args.si_max),
+            args.threads)
+        if not _srna_has_data(general, sample, "size selection"):
+            continue
+
+        asm_dir = s_out / "s04_assembly"
+        if "assembly" not in args.skip_steps:
+            contigs = step_srna_assemblies(
+                general, sirna, asm_dir, args.threads, sample)
+        else:
+            log.info(">>  Assembly skipped by user")
+            contigs = {n: c for n in SRNA_ASSEMBLERS
+                       if (c := _assembly_contigs_path(n, asm_dir / n))}
+        if not contigs:
+            log.warning(f"  [SKIP]  {sample}: no assemblies available. "
+                        "Skipping this sample.")
+            continue
+
+        merge_dir = s_out / "s05_merge"
+        if "merge" not in args.skip_steps:
+            merged = step_srna_merge(
+                contigs, merge_dir, args.threads, sample,
+                args.srna_min_contig, args.srna_merge_id, args.srna_merge_cov)
+        else:
+            merged = merge_dir / f"{sample}_contigs.fasta"
+            log.info(">>  Merge skipped by user")
+        if not _srna_has_data(merged, sample, "assembly merge"):
+            continue
+
+        if run_vq:
+            step_viralquest(
+                merged, vq_root / sample, args.threads, vq_opts, vq_version)
+        else:
+            log.info(">>  ViralQuest skipped by user")
+        log.info(_c(GREEN + BOLD, f"  [OK]  {sample} - per-sample steps complete"))
+
+    # Consolidated report over every ViralQuest result directory on disk
+    n_vq = len(list(vq_root.glob("*/*_viralquest.json"))) if vq_root.is_dir() else 0
+    if "report" in args.skip_steps:
+        log.info(">>  viralquest-report skipped by user")
+    elif n_vq >= 2:
+        name = re.sub(r"[^A-Za-z0-9._-]", "_",
+                      args.output_dir.resolve().name)[:64] or "tapir"
+        step_viralquest_report(
+            vq_root, final_results_dir / "viralquest_report", name,
+            vq_opts, args.threads)
+    else:
+        log.info(f"  {n_vq} ViralQuest result(s): the consolidated report "
+                 "needs at least 2")
+
+    log.info("")
+    log.info(_c(BOLD + CYAN, "═" * 58))
+    log.info(_c(BOLD + CYAN, f"  TAPIR v{__version__} - sRNA pipeline finished"))
+    log.info(_c(BOLD + CYAN, "═" * 58))
+    log.info(f"  Full log      : {log_path}")
+    log.info(f"  Final results : {final_results_dir}")
+
+
+def main() -> None:
+    """Parse arguments, validate them and dispatch on ``--mode``."""
+    _banner()
+    args = _build_parser().parse_args()
+    validate_args(args)
+    (run_srna if args.mode == "srna" else run_rna)(args)
 
 
 if __name__ == "__main__":
