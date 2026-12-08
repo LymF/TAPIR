@@ -64,6 +64,7 @@ import argparse
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1354,14 +1355,24 @@ def step_remove_reference_srna(
     if _checkpoint_exists(done):
         return out_fa
 
+    if fasta_is_empty(reads_fa):
+        log.warning(f"  {label} removal: input is empty or missing - "
+                    f"skipping bowtie")
+        out_fa.touch()
+        _mark_done(done)
+        return out_fa
+
     n_before = _count_sequences(reads_fa)
+    q = shlex.quote
     _run(
-        f"bowtie -f -v 1 -k 1 -p {threads} --un {out_fa} {index} {reads_fa} "
-        f"> /dev/null",
+        f"bowtie -f -v 1 -k 1 -p {threads} --un {q(str(out_fa))} "
+        f"{q(str(index))} {q(str(reads_fa))} > /dev/null",
         step=f"bowtie ({label} removal)",
         shell=True,
     )
-    n_after = _count_sequences(out_fa) if out_fa.exists() else 0
+    if not out_fa.exists():  # every read aligned: bowtie writes no --un file
+        out_fa.touch()
+    n_after = _count_sequences(out_fa)
     log.info(f"  {label} removal: {n_before:,} -> {n_after:,} reads")
     _mark_done(done)
     return out_fa
@@ -1384,6 +1395,14 @@ def step_size_select(
     gen_fa = out_dir / f"{sample}.general.fa"
     sir_fa = out_dir / f"{sample}.sirna.fa"
     if _checkpoint_exists(done):
+        return gen_fa, sir_fa
+
+    if fasta_is_empty(reads_fa):
+        log.warning("  size select: input is empty or missing - "
+                    "writing empty outputs")
+        gen_fa.touch()
+        sir_fa.touch()
+        _mark_done(done)
         return gen_fa, sir_fa
 
     for (lo, hi), out_fa, name in ((general, gen_fa, "general"),

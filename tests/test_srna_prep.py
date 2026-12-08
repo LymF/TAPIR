@@ -91,8 +91,10 @@ def test_build_bowtie_index(monkeypatch, tmp_path):
 def test_step_remove_reference_srna(monkeypatch, tmp_path):
     calls = []
     _patch(monkeypatch, calls)
+    inp = tmp_path / "in.fa"
+    inp.write_text(">r\nACGT\n")
     out = step_remove_reference_srna(
-        Path("in.fa"), Path("idx"), tmp_path, 4, "S1", "host")
+        inp, Path("idx"), tmp_path, 4, "S1", "host")
     assert out == tmp_path / "S1.nohost.fa"
     cmd = calls[0][0]
     assert isinstance(cmd, str) and calls[0][1].get("shell") is True
@@ -100,14 +102,16 @@ def test_step_remove_reference_srna(monkeypatch, tmp_path):
     assert str(out) in cmd and cmd.endswith("> /dev/null")
     assert (tmp_path / ".done_host").exists()
     assert step_remove_reference_srna(
-        Path("in.fa"), Path("idx"), tmp_path, 4, "S1", "host") == out
+        inp, Path("idx"), tmp_path, 4, "S1", "host") == out
     assert len(calls) == 1
 
 
 def test_step_size_select(monkeypatch, tmp_path):
     calls = []
     _patch(monkeypatch, calls)
-    gen, sir = step_size_select(Path("in.fa"), tmp_path, "S1", (18, 30), (21, 22), 4)
+    inp = tmp_path / "in.fa"
+    inp.write_text(">r\nACGT\n")
+    gen, sir = step_size_select(inp, tmp_path, "S1", (18, 30), (21, 22), 4)
     assert gen == tmp_path / "S1.general.fa"
     assert sir == tmp_path / "S1.sirna.fa"
     c = [[str(x) for x in cc[0]] for cc in calls]
@@ -115,5 +119,58 @@ def test_step_size_select(monkeypatch, tmp_path):
     assert c[1][2:6] == ["-m", "21", "-M", "22"]
     assert c[0][-2:] == ["-o", str(gen)]
     assert (tmp_path / ".done_size").exists()
-    assert step_size_select(Path("in.fa"), tmp_path, "S1", (18, 30), (21, 22), 4) == (gen, sir)
+    assert step_size_select(inp, tmp_path, "S1", (18, 30), (21, 22), 4) == (gen, sir)
     assert len(calls) == 2
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+def _boom(*a, **k):
+    raise AssertionError("_run must not be called")
+
+
+def test_remove_reference_empty_or_missing_input(monkeypatch, tmp_path):
+    monkeypatch.setattr(tapir, "_run", _boom)
+    out = step_remove_reference_srna(
+        tmp_path / "missing.fa", Path("idx"), tmp_path, 4, "S1", "host")
+    assert out.exists() and fasta_is_empty(out)
+    assert (tmp_path / ".done_host").exists()
+    empty = tmp_path / "e.fa"
+    empty.write_text("")
+    d2 = tmp_path / "d2"
+    out2 = step_remove_reference_srna(empty, Path("idx"), d2, 4, "S1", "bact")
+    assert out2.exists() and fasta_is_empty(out2)
+    assert (d2 / ".done_bact").exists()
+
+
+def test_size_select_empty_or_missing_input(monkeypatch, tmp_path):
+    monkeypatch.setattr(tapir, "_run", _boom)
+    gen, sir = step_size_select(
+        tmp_path / "missing.fa", tmp_path, "S1", (18, 30), (21, 22), 4)
+    assert gen.exists() and sir.exists()
+    assert fasta_is_empty(gen) and fasta_is_empty(sir)
+    assert (tmp_path / ".done_size").exists()
+
+
+def test_remove_reference_quotes_paths(monkeypatch, tmp_path):
+    calls = []
+    _patch(monkeypatch, calls)
+    d = tmp_path / "a b;c"
+    reads = tmp_path / "in put.fa"
+    reads.write_text(">r\nACGT\n")
+    step_remove_reference_srna(reads, Path("/x y/idx;1"), d, 4, "S1", "host")
+    cmd = calls[0][0]
+    import shlex
+    assert shlex.quote(str(d / "S1.nohost.fa")) in cmd
+    assert shlex.quote(str(reads)) in cmd
+    assert "'/x y/idx;1'" in cmd
+    assert shlex.split(cmd)[-2:] == [">", "/dev/null"]
+
+
+def test_remove_reference_creates_missing_un_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(tapir, "_run", lambda cmd, step, **kw: None)
+    reads = tmp_path / "in.fa"
+    reads.write_text(">r\nACGT\n")
+    out = step_remove_reference_srna(reads, Path("idx"), tmp_path, 4, "S1", "host")
+    assert out.exists() and fasta_is_empty(out)
+    assert (tmp_path / ".done_host").exists()
