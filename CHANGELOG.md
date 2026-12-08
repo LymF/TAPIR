@@ -21,13 +21,14 @@ Breaking release: the command line, the step list and the output layout changed.
 
 ### Changed
 - ViralQuest interface rewritten for ViralQuest 3 (`dev` branch, 3.1.0); output layout follows its `fastas/` and `*_viralquest.{html,json,xlsx,sqlite}` files, and `final_results/` now holds `all_samples_viral_contigs.fasta` and `all_samples_viralquest.*`
+- In rna mode the host genome is now also passed to ViralQuest for EVE screening (needs ViralQuest >= 3.1; `--no-eve-screen` disables it; costs extra time)
 - `--email` is optional: with neither `--blastn-local` nor `--email`, ViralQuest runs without BLASTn
 - ViralQuest is no longer a Python dependency; install it separately
 - Long-RNA step numbering: assembly merge is step 5, cross-sample consolidation step 6, ViralQuest step 7
 - In sRNA mode a failed library does not stop the batch; the run exits with status 1 if any library failed
 
 ### Removed
-- CAP3 (`--cap3`)
+- CAP3 (`--cap3`, `--no-cap3`)
 - COBRA contig extension (`--cobra-*`, `cobra-meta` dependency)
 - Read mapping and coverage steps (`mapping`, `coverage` in `--skip-steps`; `coverm` dependency)
 - `--max-orfs`

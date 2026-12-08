@@ -272,10 +272,21 @@ SRNA_REQUIRED_TOOLS: list[str] = [
 ]
 
 
-def required_tools(mode: str, run_viralquest: bool, viralquest_bin: str) -> list[str]:
-    """Return the executables required for ``mode`` ("rna" or "srna")."""
+def required_tools(
+    mode: str,
+    run_viralquest: bool,
+    viralquest_bin: str,
+    report_bin: str | None = None,
+) -> list[str]:
+    """Return the executables required for ``mode`` ("rna" or "srna").
+
+    ``report_bin`` (the ``viralquest-report`` executable) is appended when given.
+    """
     base = RNA_REQUIRED_TOOLS if mode == "rna" else SRNA_REQUIRED_TOOLS
-    return list(base) + ([viralquest_bin] if run_viralquest else [])
+    tools = list(base) + ([viralquest_bin] if run_viralquest else [])
+    if report_bin:
+        tools.append(report_bin)
+    return tools
 
 
 def _check_tools(tools: list[str]) -> None:
@@ -938,8 +949,14 @@ class VQOptions:
         ``--host-genome`` doubles as the EVE-screening genome unless
         ``--no-eve-screen`` is given.
         """
+        binary = args.viralquest_bin
+        found = shutil.which(binary)
+        if found:
+            binary = os.path.abspath(found)
+        elif os.sep in binary:
+            binary = os.path.abspath(binary)
         return cls(
-            bin=args.viralquest_bin,
+            bin=binary,
             db_dir=args.vq_db_dir,
             nr_dmnd=args.nr_dmnd,
             nr_block_size=args.nr_block_size,
@@ -1031,8 +1048,14 @@ def build_viralquest_cmd(
         if opts.blastn_retries is not None:
             cmd += ["--blastn-online-retries", str(opts.blastn_retries)]
 
-    if opts.host_genome and version >= (3, 1, 0):
-        cmd += ["--host-genome", str(opts.host_genome.resolve())]
+    if opts.host_genome:
+        if version >= (3, 1, 0):
+            cmd += ["--host-genome", str(opts.host_genome.resolve())]
+        else:
+            log.warning(
+                "EVE screening is disabled: --host-genome is passed to "
+                "ViralQuest only from version 3.1 (found "
+                f"{'.'.join(map(str, version))}).")
     if opts.no_synteny:
         cmd.append("--no-synteny")
     if opts.skip_seq_quality:
@@ -1096,6 +1119,9 @@ def step_viralquest(
 
     if not opts.blastn_local and not opts.email:
         log.warning("Neither --blastn-local nor --email given: ViralQuest runs without BLASTn.")
+    if opts.llm_type and not opts.nr_dmnd:
+        log.warning("LLM scoring options given without --nr-dmnd: ViralQuest "
+                    "skips LLM scoring when no nr database is provided.")
 
     cmd = build_viralquest_cmd(opts, contigs, out_dir, threads, version)
     _run(cmd, step="ViralQuest", cwd=out_dir)
@@ -1326,11 +1352,15 @@ def build_bowtie_index(genome: Path, out_dir: Path, threads: int) -> Path:
     """Build (or reuse) a bowtie v1 index; returns the index prefix."""
     out_dir.mkdir(parents=True, exist_ok=True)
     idx = out_dir / f"{genome.stem}_idx"
-    if Path(f"{idx}.1.ebwt").exists():
+    done = out_dir / ".done_host_index"
+    has_index = (Path(f"{idx}.1.ebwt").exists()
+                 or Path(f"{idx}.1.ebwtl").exists())
+    if has_index and _checkpoint_exists(done):
         log.info(_c(YELLOW, f">>  bowtie index found - skipping: {idx.name}"))
         return idx
     _run(["bowtie-build", "--threads", threads, genome, idx],
          step="bowtie-build")
+    _mark_done(done)
     return idx
 
 
@@ -1714,7 +1744,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="tapir",
         description=(
             "TAPIR - Transcriptome Assembly Pipeline for Identification of RNA viruses\n"
-            "End-to-end viral discovery from paired-end metatranscriptomics data."
+            "End-to-end viral discovery from metatranscriptomics (--mode rna, "
+            "paired-end reads) or small-RNA (--mode srna, single-end reads) data."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1733,6 +1764,12 @@ def _build_parser() -> argparse.ArgumentParser:
         --llm-type google --llm-model gemini-2.0-flash --llm-tokens low \\
         --llm-api-key $GEMINI_KEY
 
+━━━ Small-RNA run (--mode srna) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  tapir --mode srna -i /data/srna -o /results \\
+        --srna-suffix .fastq.gz --adapter TGGAATTCTCGGGTGCCAAGG \\
+        --host-genome /refs/host.fa \\
+        -t 32 --ram 128 --email you@example.org
+
 ━━━ Resume an interrupted run ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   Re-run the same command - checkpoints are automatic.
 
@@ -1746,7 +1783,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # Input / output
     io = p.add_argument_group("Input / Output")
     io.add_argument("-i", "--input-dir",  required=True,  type=Path,
-                    help="Directory containing paired FASTQ files")
+                    help="Directory with the FASTQ files: paired files "
+                         "(--r1-suffix / --r2-suffix) in rna mode; single-end "
+                         "files ending in --srna-suffix in srna mode")
     io.add_argument("-o", "--output-dir", required=True,  type=Path,
                     help="Output directory (created if absent)")
     io.add_argument("--r1-suffix", default="_R1.fastq.gz", metavar="SUFFIX",
@@ -1757,7 +1796,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # Host removal
     hr = p.add_argument_group("Host removal")
     hr.add_argument("--host-genome", type=Path, metavar="FASTA",
-                    help="Host reference genome FASTA for Bowtie2 alignment")
+                    help="Host reference genome FASTA; indexed with bowtie2 in "
+                         "rna mode and with bowtie (v1) in srna mode")
     hr.add_argument("--skip-host-removal", action="store_true",
                     help="Bypass host decontamination (reads assumed clean)")
 
@@ -1780,7 +1820,11 @@ def _build_parser() -> argparse.ArgumentParser:
     # ViralQuest 3
     vq = p.add_argument_group("ViralQuest 3 / Databases")
     vq.add_argument("--viralquest-bin", default="viralquest", metavar="PATH",
-                    help="ViralQuest executable; version 3 or newer  [%(default)s]")
+                    help="ViralQuest executable; version 3 or newer. In srna "
+                         "mode the report executable must be named "
+                         "<PATH>-report and sit next to it (a wrapper "
+                         "'viralquest3' needs 'viralquest3-report')  "
+                         "[%(default)s]")
     vq.add_argument("--vq-db-dir", type=Path, metavar="DIR",
                     help="Directory with the five ViralQuest database files "
                          "(default: ViralQuest's own data/ folder)")
@@ -1814,10 +1858,12 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Skip the ViralQuest sequence-quality module")
     vq.add_argument("--kmer", type=int, metavar="K",
                     help="k-mer size for the ViralQuest repetitiveness score")
-    vq.add_argument("--min-identity", type=float, metavar="X",
-                    help="ViralQuest minimum identity filter")
-    vq.add_argument("--min-coverage", type=float, metavar="X",
-                    help="ViralQuest minimum coverage filter")
+    vq.add_argument("--min-identity", type=float, metavar="PCT",
+                    help="ViralQuest intra-cluster BLASTn identity, in percent "
+                         "(ViralQuest default 90.0); not a detection filter")
+    vq.add_argument("--min-coverage", type=float, metavar="PCT",
+                    help="ViralQuest intra-cluster BLASTn coverage, in percent "
+                         "(ViralQuest default 50.0); not a detection filter")
     vq.add_argument("--force-viral", action="store_true",
                     help="Pass --force to ViralQuest: export all sequences, "
                          "ignoring its viral confirmation filters")
@@ -2036,6 +2082,12 @@ def validate_args(args: argparse.Namespace) -> None:
             and "host" not in args.skip_steps):
         parser.error("--host-genome is required unless --skip-host-removal "
                      "is set")
+    llm = {"--llm-type": args.llm_type, "--llm-model": args.llm_model,
+           "--llm-tokens": args.llm_tokens}
+    if any(llm.values()) and not all(llm.values()):
+        missing = [f for f, v in llm.items() if not v]
+        parser.error("LLM scoring needs --llm-type, --llm-model and "
+                     f"--llm-tokens together (missing: {', '.join(missing)})")
 
 
 def find_srna_reads(input_dir: Path, suffix: str) -> list[tuple[str, Path]]:
@@ -2054,7 +2106,8 @@ def viralquest_report_bin(vq_bin: str) -> str:
     """Derive the ``viralquest-report`` executable from the ViralQuest one.
 
     ``<dir>/viralquest`` becomes ``<dir>/viralquest-report``; a bare name
-    stays bare.
+    stays bare.  The report executable must therefore be named
+    ``<viralquest-bin>-report`` and sit next to the ViralQuest one.
     """
     return vq_bin + "-report"
 
@@ -2345,7 +2398,10 @@ def run_srna(args: argparse.Namespace) -> None:
 
     run_vq = "viralquest" not in args.skip_steps
     vq_opts = VQOptions.from_args(args)
-    _check_tools(required_tools("srna", run_vq, vq_opts.bin))
+    need_report = run_vq and "report" not in args.skip_steps
+    _check_tools(required_tools(
+        "srna", run_vq, vq_opts.bin,
+        viralquest_report_bin(vq_opts.bin) if need_report else None))
     vq_version = get_viralquest_version(vq_opts.bin) if run_vq else (0, 0, 0)
 
     use_host = not args.skip_host_removal and "host" not in args.skip_steps
@@ -2360,8 +2416,11 @@ def run_srna(args: argparse.Namespace) -> None:
     log.info(f"  Samples detected : {len(samples)}")
     vq_root = final_results_dir / "viralquest"
 
+    current_step = ["start"]
+
     def process(sample: str, reads: Path) -> bool:
         """Run one sample; True if it reached the end, False if skipped."""
+        current_step[0] = "fastp"
         s_out = args.output_dir / sample
         log.info("")
         log.info(_c(BOLD + MAGENTA, f"{'━'*58}"))
@@ -2379,6 +2438,7 @@ def run_srna(args: argparse.Namespace) -> None:
             return False
 
         if use_host:
+            current_step[0] = "host removal"
             cur = step_remove_reference_srna(
                 cur, host_idx, s_out / "s02_host", args.threads, sample, "host")
             if not _srna_has_data(cur, sample, "host removal"):
@@ -2386,12 +2446,14 @@ def run_srna(args: argparse.Namespace) -> None:
         else:
             log.info(">>  Host removal skipped")
         if use_bact:
+            current_step[0] = "bacteria removal"
             cur = step_remove_reference_srna(
                 cur, Path(args.bacteria_index), s_out / "s02b_bacteria",
                 args.threads, sample, "bacteria")
             if not _srna_has_data(cur, sample, "bacteria removal"):
                 return False
 
+        current_step[0] = "size selection"
         general, sirna = step_size_select(
             cur, s_out / "s03_size", sample,
             (args.srna_min, args.srna_max), (args.si_min, args.si_max),
@@ -2399,6 +2461,7 @@ def run_srna(args: argparse.Namespace) -> None:
         if not _srna_has_data(general, sample, "size selection"):
             return False
 
+        current_step[0] = "assembly"
         asm_dir = s_out / "s04_assembly"
         if "assembly" not in args.skip_steps:
             contigs = step_srna_assemblies(
@@ -2412,6 +2475,7 @@ def run_srna(args: argparse.Namespace) -> None:
                         "Skipping this sample.")
             return False
 
+        current_step[0] = "merge"
         merge_dir = s_out / "s05_merge"
         if "merge" not in args.skip_steps:
             merged = step_srna_merge(
@@ -2424,6 +2488,7 @@ def run_srna(args: argparse.Namespace) -> None:
             return False
 
         if run_vq:
+            current_step[0] = "viralquest"
             step_viralquest(
                 merged, vq_root / sample, args.threads, vq_opts, vq_version)
         else:
@@ -2441,7 +2506,12 @@ def run_srna(args: argparse.Namespace) -> None:
             else:
                 skipped.append(sample)
         except (SystemExit, Exception) as exc:  # one bad library must not stop the batch
-            log.error(_c(RED, f"  [FAILED]  {sample}: {exc}"))
+            if isinstance(exc, SystemExit) and not isinstance(exc.code, str):
+                msg = f"exit code {exc.code}"
+            else:
+                msg = str(exc) or type(exc).__name__
+            log.error(_c(RED, f"  [FAILED]  {sample} FAILED at "
+                              f"{current_step[0]}: {msg}"))
             failed.append(sample)
 
     # Summary first, so it is never lost if the report step exits

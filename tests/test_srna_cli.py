@@ -259,7 +259,7 @@ def test_run_srna_isolates_failing_sample(monkeypatch, tmp_path, logs):
     assert exc.value.code == 1
     b = [c[0] for c in calls if len(c) > 1 and c[1] == "B"]
     assert b == ["fastp", "host", "bacteria", "size", "assembly", "merge", "viralquest"]
-    assert any(l.startswith("ERROR") and "[FAILED]" in l and "A: boom" in l for l in logs)
+    assert any(l.startswith("ERROR") and "A FAILED at assembly: boom" in l for l in logs)
     assert any("Failed samples: A" in l for l in logs)
 
 
@@ -410,7 +410,7 @@ def test_report_not_run_when_only_one_sample_succeeded(monkeypatch, tmp_path, lo
         tapir.run_srna(_args(tmp_path, tmp_path / "in"))
     assert exc.value.code == 1
     assert not [c for c in calls if c[0] == "report"]
-    assert any("[FAILED]" in l and "B: vq died" in l for l in logs)
+    assert any("B FAILED at viralquest: vq died" in l for l in logs)
 
 
 def test_report_input_has_only_successful_samples(monkeypatch, tmp_path, logs):

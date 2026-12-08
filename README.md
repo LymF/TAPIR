@@ -262,7 +262,7 @@ update_blastdb.pl --decompress core_nt
 
 **7. Tell TAPIR where ViralQuest is**
 
-If `viralquest` is not on `PATH` in the environment where you run TAPIR, pass its full path. TAPIR derives the `viralquest-report` path from it (same folder, name plus `-report`).
+If `viralquest` is not on `PATH` in the environment where you run TAPIR, pass its full path. TAPIR derives the `viralquest-report` path from it (same folder, name plus `-report`): the report executable must be named `<viralquest-bin>-report`, so a wrapper called `viralquest3` needs a `viralquest3-report` next to it. In sRNA mode TAPIR checks that this executable exists at start (unless `report` or `viralquest` is in `--skip-steps`).
 
 ```bash
 tapir ... --viralquest-bin /path/to/envs/viralquest/bin/viralquest
@@ -355,9 +355,11 @@ Valid steps depend on the mode:
 ### Local LLM via Ollama
 
 ```bash
-tapir ... --llm-type ollama --llm-model qwen3:8b
+tapir ... --nr-dmnd /dbs/nr.dmnd --llm-type ollama --llm-model qwen3:8b --llm-tokens low
 # No API key required. Minimum recommended model: qwen3:4b
 ```
+
+`--llm-type`, `--llm-model` and `--llm-tokens` must be given together (TAPIR stops with an error otherwise). ViralQuest skips LLM scoring when no `--nr-dmnd` database is given; TAPIR logs a warning in that case.
 
 ### Small-RNA caveats
 
@@ -428,7 +430,7 @@ Both modes share these options. The right column is the ViralQuest 3.1.0 option 
 
 | Parameter | Default | ViralQuest option | Description |
 |---|---|---|---|
-| `--viralquest-bin PATH` | `viralquest` | (executable) | ViralQuest executable; version 3 or newer, checked with `-v` |
+| `--viralquest-bin PATH` | `viralquest` | (executable) | ViralQuest executable; version 3 or newer, checked with `-v`. The report executable must be named `<PATH>-report` |
 | `--vq-db-dir DIR` | ViralQuest `data/` | `--db-dir` | Directory with the five ViralQuest database files |
 | `--nr-dmnd PATH` | none | `-nr` | DIAMOND-formatted NCBI nr (or ClusteredNR) database |
 | `--nr-block-size N` | ViralQuest default | `--nr-block-size` | DIAMOND block size for the nr search (GB of RAM per pass) |
@@ -445,8 +447,8 @@ Both modes share these options. The right column is the ViralQuest 3.1.0 option 
 | `--no-synteny` | `False` | `--no-synteny` | Skip the synteny module |
 | `--skip-seq-quality` | `False` | `--skip-seq-quality` | Skip the sequence-quality module |
 | `--kmer K` | ViralQuest default | `--kmer` | k-mer size for the repetitiveness score |
-| `--min-identity X` | ViralQuest default | `--min-identity` | Minimum identity filter |
-| `--min-coverage X` | ViralQuest default | `--min-coverage` | Minimum coverage filter |
+| `--min-identity PCT` | ViralQuest default (90.0) | `--min-identity` | Intra-cluster BLASTn identity, in percent (not a detection filter) |
+| `--min-coverage PCT` | ViralQuest default (50.0) | `--min-coverage` | Intra-cluster BLASTn coverage, in percent (not a detection filter) |
 | `--force-viral` | `False` | `--force` | Export all sequences, ignoring ViralQuest's viral confirmation filters |
 
 ### LLM scoring (ViralQuest)
