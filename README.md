@@ -122,7 +122,25 @@ TAPIR checks at start that the tools required for the chosen mode are on `PATH`,
 
 ## Installation
 
-All methods give a `tapir` command. ViralQuest 3 is **not** bundled by any of them; install it as described in [Installing ViralQuest 3](#installing-viralquest-3).
+### Quick install (recommended, Linux)
+
+One conda environment with TAPIR, every external tool it calls and ViralQuest 3 (`dev` branch, 3.1.0):
+
+```bash
+git clone https://github.com/LymF/TAPIR.git && cd TAPIR
+mamba env create -f environment.yml        # or: conda env create -f environment.yml
+conda activate tapir
+
+viralquest-download --db-dir ~/viral-dbs   # reference databases, once
+tapir --version
+viralquest -v                              # ViralQuest v3.1.0
+```
+
+`tapir` finds `viralquest` on the PATH of the active environment, so `--viralquest-bin` is not needed. Pass `--vq-db-dir ~/viral-dbs` (the folder you gave to `viralquest-download`) when you run TAPIR. The external tools that `viralquest-setup` would otherwise fetch with pixi (diamond, blast, salmon, minimap2, jellyfish, cap3) come from conda in this file, so `viralquest-setup` is not needed. Optional extras (NR, `core_nt`) are described in [Installing ViralQuest 3](#installing-viralquest-3).
+
+The methods below install pieces separately.
+
+All of them give a `tapir` command. Option A, B and C do **not** bundle ViralQuest 3; install it as described in [Installing ViralQuest 3](#installing-viralquest-3).
 
 ### Option A - conda
 

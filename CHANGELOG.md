@@ -18,6 +18,7 @@ Breaking release: the command line, the step list and the output layout changed.
 - `--host-genome` is also passed to ViralQuest 3.1 for EVE screening
 - The ViralQuest version is read with `-v` at start; versions below 3 are refused
 - README section "Installing ViralQuest 3"
+- `environment.yml`: one conda environment with TAPIR, all external tools and ViralQuest 3 (`dev` branch), so a single `conda env create` replaces the separate installs
 
 ### Changed
 - ViralQuest interface rewritten for ViralQuest 3 (`dev` branch, 3.1.0); output layout follows its `fastas/` and `*_viralquest.{html,json,xlsx,sqlite}` files, and `final_results/` now holds `all_samples_viral_contigs.fasta` and `all_samples_viralquest.*`

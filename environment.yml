@@ -1,0 +1,42 @@
+# TAPIR 2 + ViralQuest 3 in one conda environment (Linux).
+#
+#   conda env create -f environment.yml
+#   conda activate tapir
+#   viralquest-download --db-dir /path/to/viral-dbs     # reference databases (once)
+#   tapir --help
+#
+# ViralQuest is installed from its `dev` branch (3.1.0): the main branch lacks
+# --host-genome (EVE screening).  Its external tools come from conda below, so
+# `viralquest-setup` (which would install pixi) is not needed.
+name: tapir
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12
+  - pip
+  - biopython>=1.87
+  # TAPIR: read QC, host removal, assembly, dereplication
+  - fastp
+  - bowtie
+  - bowtie2
+  - samtools>=1.21
+  - seqkit
+  - spades>=3.15
+  - megahit
+  - mmseqs2
+  # TAPIR sRNA mode: Velvet assemblies
+  - velvet
+  - perl-velvetoptimiser
+  # ViralQuest 3 external tools (the ones `viralquest-setup` would fetch with pixi)
+  - diamond>=2.1.24
+  - blast>=2.16
+  - salmon>=1.11.4
+  - minimap2>=2.28
+  - kmer-jellyfish>=2.3
+  - cap3
+  - orfipy
+  - pyhmmer>=0.10
+  - pip:
+      - git+https://github.com/gabrielvpina/viralquest.git@dev
+      - git+https://github.com/LymF/TAPIR.git
