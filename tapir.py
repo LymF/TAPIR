@@ -1479,7 +1479,11 @@ def build_assembly_cmds(workdir: Path, threads: int) -> dict[str, list[str]]:
 
 
 def _assembly_contigs_path(name: str, asm_dir: Path) -> Path | None:
-    """Locate the contigs FASTA an assembler wrote (None if absent/empty)."""
+    """Locate the contigs FASTA an assembler wrote.
+
+    Returns None only when no contigs file exists; an existing but empty
+    file (assembler ran, produced 0 contigs) is returned like any other.
+    """
     if name == "velvetopt":
         cands = [asm_dir / "final" / "contigs.fa"]
     elif name == "velvet15":
@@ -1488,9 +1492,24 @@ def _assembly_contigs_path(name: str, asm_dir: Path) -> Path | None:
         cands = [asm_dir / "spades" / "scaffolds.fasta",
                  asm_dir / "spades" / "contigs.fasta"]
     for c in cands:
-        if c.exists() and c.stat().st_size > 0:
+        if c.is_file() and c.stat().st_size > 0:
+            return c
+    for c in cands:  # fall back to an empty file: success with 0 contigs
+        if c.is_file():
             return c
     return None
+
+
+_ASSEMBLER_TOOLS: dict[str, list[str]] = {
+    "velvetopt": ["VelvetOptimiser.pl"],
+    "velvet15": ["velveth", "velvetg"],
+    "spades": ["spades.py"],
+    "spades2023": ["spades.py"],
+}
+_ASSEMBLER_OUTDIR: dict[str, str] = {
+    "velvetopt": "final", "velvet15": "v15",
+    "spades": "spades", "spades2023": "spades",
+}
 
 
 def step_srna_assemblies(
@@ -1509,9 +1528,14 @@ def step_srna_assemblies(
 
     * empty ``general`` FASTA: warns and returns ``{}`` (caller skips the sample);
     * empty ``sirna`` FASTA: ``spades2023`` is skipped (not a failure);
+    * failure = non-zero exit or no contigs file; an assembler that exits 0
+      and writes an empty contigs file succeeded with 0 contigs and stays in
+      the returned dict (the merge step copes with empty files);
     * some assemblers failed: warning naming the log; the successful results
-      are returned but ``.done_assembly`` is NOT written, so a re-run retries;
-    * all failed: ``SystemExit``.
+      are returned but ``.done_assembly`` is NOT written, so a re-run retries
+      (stale output dirs are removed first);
+    * all failed: ``SystemExit`` naming every log;
+    * missing assembler binaries: ``SystemExit`` before anything is launched.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     done = out_dir / ".done_assembly"
@@ -1531,6 +1555,11 @@ def step_srna_assemblies(
             return found  # type: ignore[return-value]
         log.warning("  assembly checkpoint found but contigs are missing - rerunning")
 
+    needed = sorted({t for n in names for t in _ASSEMBLER_TOOLS[n]})
+    missing = [t for t in needed if not shutil.which(t)]
+    if missing:
+        sys.exit("Missing assembler tools on PATH: " + ", ".join(missing))
+
     per = max(1, threads // 4)
     cmds = build_assembly_cmds(out_dir, per)
     env = {**os.environ, **velvetopt_env()} if "velvetopt" in names else None
@@ -1539,39 +1568,57 @@ def step_srna_assemblies(
 
     procs: dict[str, subprocess.Popen] = {}
     logs = {}
-    for name in names:
-        d = out_dir / name
-        d.mkdir(exist_ok=True)
-        for link, target in (("reads_general.fa", general), ("reads_sirna.fa", sirna)):
-            lp = d / link
-            if lp.is_symlink() or lp.exists():
-                lp.unlink()
-            lp.symlink_to(Path(target).resolve())
-        logs[name] = open(d / f"{name}.log", "w")
-        procs[name] = subprocess.Popen(
-            cmds[name], cwd=d, env=env,
-            stdout=logs[name], stderr=subprocess.STDOUT,
-        )
+    try:
+        for name in names:
+            d = out_dir / name
+            d.mkdir(exist_ok=True)
+            # stale output from a failed earlier attempt: the tools refuse it
+            shutil.rmtree(d / _ASSEMBLER_OUTDIR[name], ignore_errors=True)
+            for link, target in (("reads_general.fa", general),
+                                 ("reads_sirna.fa", sirna)):
+                lp = d / link
+                if lp.is_symlink() or lp.exists():
+                    lp.unlink()
+                lp.symlink_to(Path(target).resolve())
+            logs[name] = open(d / f"{name}.log", "w")
+            procs[name] = subprocess.Popen(
+                cmds[name], cwd=d, env=env,
+                stdout=logs[name], stderr=subprocess.STDOUT,
+            )
+    except OSError as exc:
+        for proc in procs.values():
+            proc.terminate()
+        for proc in procs.values():
+            proc.wait()
+        for fh in logs.values():
+            fh.close()
+        sys.exit(f"Could not launch sRNA assembler ({exc}); "
+                 "started assemblers were terminated.")
 
     results: dict[str, Path] = {}
-    failed = 0
+    failed_logs: list[str] = []
     for name, proc in procs.items():
         rc = proc.wait()
         logs[name].close()
         contigs = _assembly_contigs_path(name, out_dir / name) if rc == 0 else None
         if contigs is None:
-            failed += 1
+            logpath = out_dir / name / f"{name}.log"
+            failed_logs.append(str(logpath))
             log.warning(_c(YELLOW, f"  {name} FAILED (exit {rc}"
-                           f"{'' if rc else ', no contigs written'}); "
-                           f"see {out_dir / name / (name + '.log')}"))
+                           f"{'' if rc else ', no contigs file written'}); "
+                           f"see {logpath}"))
         else:
             results[name] = contigs
-            log.info(f"  {name}: {_count_sequences(contigs):,} contigs")
+            n = _count_sequences(contigs)
+            (log.info if n else log.warning)(
+                f"  {name}: {n:,} contigs" + ("" if n else " (assembler ran, 0 contigs)"))
+    failed = len(failed_logs)
 
     if not results:
-        log.error(_c(RED, f"[{sample}] all sRNA assemblies failed - see the "
-                          f"logs under {out_dir}"))
-        sys.exit(1)
+        msg = (f"[{sample}] all sRNA assemblies failed - see "
+               + ", ".join(failed_logs))
+        log.error(_c(RED, msg))
+        sys.exit(msg)
     if failed:
         log.warning(f"  {failed} assembly(ies) failed: step will rerun next time")
     else:

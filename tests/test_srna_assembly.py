@@ -133,20 +133,27 @@ def test_merge_renames_headers(tmp_path, monkeypatch):
 class _FakePopen:
     """Stands in for subprocess.Popen: creates the contigs file, exits rc."""
     fail = set()
+    empty = set()
+    nofile = set()
     launched = []
+    envs = {}
+    stale_seen = {}
 
     def __init__(self, cmd, cwd=None, env=None, stdout=None, stderr=None):
         cwd = Path(cwd)
         name = cwd.name
         _FakePopen.launched.append((name, cmd, cwd))
+        _FakePopen.envs[name] = env
+        _FakePopen.stale_seen[name] = [d.name for d in cwd.iterdir()
+                                       if d.is_dir()]
         self.rc = 1 if name in _FakePopen.fail else 0
-        if self.rc == 0:
+        if self.rc == 0 and name not in _FakePopen.nofile:
             target = {"velvetopt": "final/contigs.fa", "velvet15": "v15/contigs.fa",
                       "spades": "spades/scaffolds.fasta",
                       "spades2023": "spades/contigs.fasta"}[name]
             p = cwd / target
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(">x\nACGT\n")
+            p.write_text("" if name in _FakePopen.empty else ">x\nACGT\n")
 
     def wait(self):
         return self.rc
@@ -155,9 +162,15 @@ class _FakePopen:
 @pytest.fixture
 def fake_popen(monkeypatch):
     _FakePopen.fail = set()
+    _FakePopen.empty = set()
+    _FakePopen.nofile = set()
     _FakePopen.launched = []
+    _FakePopen.envs = {}
+    _FakePopen.stale_seen = {}
     monkeypatch.setattr(tapir.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(tapir, "velvetopt_env", lambda: {"LC_ALL": "C"})
+    monkeypatch.setattr(tapir.shutil, "which", lambda n: f"/bin/{n}")
+    monkeypatch.setattr(tapir, "velvetopt_env",
+                        lambda: {"PERL5LIB": "/fake/perl", "LC_ALL": "C"})
     return _FakePopen
 
 
@@ -204,3 +217,134 @@ def test_assemblies_empty_general_returns_empty(tmp_path, fake_popen):
     sir = _write(tmp_path / "s.fa", ">r\nACGTACGTACGTACGTACGT\n")
     assert step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1") == {}
     assert fake_popen.launched == []
+
+
+def _inputs(tmp_path):
+    return (_write(tmp_path / "g.fa", ">r\nACGTACGTACGTACG\n"),
+            _write(tmp_path / "s.fa", ">r\nACGTACGTACGTACGTACGT\n"))
+
+
+def test_all_empty_contigs_is_success(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    fake_popen.empty = {"velvetopt", "velvet15", "spades", "spades2023"}
+    res = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert len(res) == 4
+    assert all(p.exists() and p.stat().st_size == 0 for p in res.values())
+    assert (tmp_path / "asm" / ".done_assembly").exists()
+
+
+def test_one_empty_one_nonempty_kept(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    fake_popen.empty = {"velvet15"}
+    res = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert "velvet15" in res and "spades" in res
+    assert (tmp_path / "asm" / ".done_assembly").exists()
+
+
+def test_exit0_without_contigs_file_is_failure(tmp_path, fake_popen, caplog):
+    gen, sir = _inputs(tmp_path)
+    fake_popen.nofile = {"spades"}
+    with caplog.at_level("WARNING", logger="tapir"):
+        res = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert "spades" not in res and len(res) == 3
+    assert not (tmp_path / "asm" / ".done_assembly").exists()
+    assert str(tmp_path / "asm" / "spades" / "spades.log") in caplog.text
+
+
+def test_rerun_hits_checkpoint(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    first = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    fake_popen.launched.clear()
+    second = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert second == first
+    assert fake_popen.launched == []
+
+
+def test_rerun_checkpoint_with_empty_contigs(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    fake_popen.empty = {"velvetopt", "velvet15", "spades", "spades2023"}
+    first = step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    fake_popen.launched.clear()
+    assert step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1") == first
+    assert fake_popen.launched == []
+
+
+def test_missing_tool_exits_before_launch(tmp_path, fake_popen, monkeypatch):
+    gen, sir = _inputs(tmp_path)
+    monkeypatch.setattr(tapir.shutil, "which",
+                        lambda n: None if n == "spades.py" else f"/bin/{n}")
+    with pytest.raises(SystemExit) as e:
+        step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert "spades.py" in str(e.value)
+    assert fake_popen.launched == []
+
+
+def test_launch_oserror_terminates_started(tmp_path, monkeypatch):
+    gen, sir = _inputs(tmp_path)
+    started = []
+
+    class P:
+        def __init__(self, cmd, cwd=None, **kw):
+            if Path(cwd).name == "spades":
+                raise FileNotFoundError("spades.py")
+            self.terminated = self.waited = False
+            started.append(self)
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self):
+            self.waited = True
+            return -15
+
+    monkeypatch.setattr(tapir.subprocess, "Popen", P)
+    monkeypatch.setattr(tapir.shutil, "which", lambda n: f"/bin/{n}")
+    monkeypatch.setattr(tapir, "velvetopt_env", lambda: {"LC_ALL": "C"})
+    with pytest.raises(SystemExit):
+        step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert started and all(p.terminated and p.waited for p in started)
+
+
+def test_all_failed_message_names_logs(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    fake_popen.fail = {"velvetopt", "velvet15", "spades", "spades2023"}
+    out = tmp_path / "asm"
+    with pytest.raises(SystemExit) as e:
+        step_srna_assemblies(gen, sir, out, 8, "S1")
+    for n in ("velvetopt", "velvet15", "spades", "spades2023"):
+        assert str(out / n / f"{n}.log") in str(e.value)
+
+
+def test_velvetopt_env_passed_to_popen(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    step_srna_assemblies(gen, sir, tmp_path / "asm", 8, "S1")
+    assert fake_popen.envs["velvetopt"]["PERL5LIB"] == "/fake/perl"
+
+
+def test_stale_output_dir_removed_before_retry(tmp_path, fake_popen):
+    gen, sir = _inputs(tmp_path)
+    out = tmp_path / "asm"
+    (out / "spades" / "spades").mkdir(parents=True)
+    (out / "spades" / "spades" / "junk").write_text("x")
+    (out / "velvetopt" / "final").mkdir(parents=True)
+    step_srna_assemblies(gen, sir, out, 8, "S1")
+    assert "spades" not in fake_popen.stale_seen["spades"]
+    assert "final" not in fake_popen.stale_seen["velvetopt"]
+
+
+def test_cmd_details_and_threads():
+    cmds = build_assembly_cmds(Path("/x"), 4)
+    vo = cmds["velvetopt"]
+    assert vo[vo.index("-p") + 1] == "vopt" and vo[vo.index("-d") + 1] == "final"
+    assert ("velvetg v15 -exp_cov auto -cov_cutoff auto -min_contig_lgth 50"
+            in cmds["velvet15"][-1])
+    assert cmds["spades"][cmds["spades"].index("-t") + 1] == "4"
+
+
+@pytest.mark.parametrize("threads,expected", [(16, "4"), (2, "1")])
+def test_assembler_threads_from_total(tmp_path, fake_popen, threads, expected):
+    gen, sir = _inputs(tmp_path)
+    step_srna_assemblies(gen, sir, tmp_path / "asm", threads, "S1")
+    cmds = {n: c for n, c, _ in fake_popen.launched}
+    assert cmds["spades"][cmds["spades"].index("-t") + 1] == expected
+    assert cmds["velvetopt"][cmds["velvetopt"].index("-t") + 1] == expected
