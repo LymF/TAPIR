@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapir-pipeline"
-version = "1.2.0"
+version = "2.0.0"
 description = "Transcriptome Assembly Pipeline for Identification of RNA viruses"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,8 +17,6 @@ classifiers = [
 ]
 dependencies = [
     "biopython>=1.80",
-    "cobra-meta",
-    "viralquest",
 ]
 
 [project.scripts]

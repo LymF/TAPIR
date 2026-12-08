@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.0.0] — 2026-12-08
+
+Breaking release: the command line, the step list and the output layout changed.
+
+### Added
+- **`--mode srna`**: small-RNA pipeline for single-end libraries (fastp with a required 3' adapter, bowtie host and optional bacteria removal, seqkit size selection, four assemblies with VelvetOptimiser, velvet and SPAdes, MMseqs2 merge, ViralQuest per library, then `viralquest-report`)
+- sRNA options: `--adapter`, `--no-adapter-trim`, `--srna-suffix`, `--srna-min`, `--srna-max`, `--si-min`, `--si-max`, `--bacteria-index`, `--srna-min-contig`, `--srna-merge-id`, `--srna-merge-cov`
+- ViralQuest 3 options: `--viralquest-bin`, `--vq-db-dir`, `--nr-block-size`, `--nr-index-chunks`, `--nr-tmpdir`, `--blastn-batch`, `--blastn-timeout`, `--blastn-retries`, `--no-eve-screen`, `--no-synteny`, `--skip-seq-quality`, `--kmer`, `--min-identity`, `--min-coverage`, `--force-viral`, `--llm-tokens`
+- `--host-genome` is also passed to ViralQuest 3.1 for EVE screening
+- The ViralQuest version is read with `-v` at start; versions below 3 are refused
+- README section "Installing ViralQuest 3"
+
+### Changed
+- ViralQuest interface rewritten for ViralQuest 3 (`dev` branch, 3.1.0); output layout follows its `fastas/` and `*_viralquest.{html,json,xlsx,sqlite}` files, and `final_results/` now holds `all_samples_viral_contigs.fasta` and `all_samples_viralquest.*`
+- `--email` is optional: with neither `--blastn-local` nor `--email`, ViralQuest runs without BLASTn
+- ViralQuest is no longer a Python dependency; install it separately
+- Long-RNA step numbering: assembly merge is step 5, cross-sample consolidation step 6, ViralQuest step 7
+- In sRNA mode a failed library does not stop the batch; the run exits with status 1 if any library failed
+
+### Removed
+- CAP3 (`--cap3`)
+- COBRA contig extension (`--cobra-*`, `cobra-meta` dependency)
+- Read mapping and coverage steps (`mapping`, `coverage` in `--skip-steps`; `coverm` dependency)
+- `--max-orfs`
+- The five ViralQuest database flags (`--viral-dmnd`, `--rvdb-hmm`, `--eggnog-hmm`, `--vfam-hmm`, `--pfam-hmm`); use `--vq-db-dir` or ViralQuest's own `data/` folder
+
+---
+
 ## [1.1.0] — 2026-05-22
 
 ### Added

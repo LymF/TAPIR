@@ -1,10 +1,11 @@
-{% set version = "1.2.0" %}
+{% set version = "2.0.0" %}
 
 package:
   name: tapir-pipeline
   version: {{ version }}
 
 source:
+  # update the url and sha256 after the 2.0.0 PyPI release
   url: https://files.pythonhosted.org/packages/21/ac/dc9b8f7cb96075548cb9f7180f8a8edf38add8403dffb442034cb00ba144/tapir_pipeline-{{ version }}.tar.gz
   sha256: bdcc4948164732700343c3eccb68534efd3710f33ac3fc7805698a0fb1792334
 
@@ -27,14 +28,16 @@ requirements:
   run:
     - python >=3.11
     - biopython >=1.80
-    - cobra-meta
     - fastp
     - bowtie2
+    - bowtie
     - samtools
+    - seqkit
+    - velvet
+    - perl-velvetoptimiser
     - spades >=3.15
     - megahit
     - mmseqs2
-    - coverm
     - pip
 
 test:
@@ -48,11 +51,15 @@ about:
   summary: "End-to-end pipeline for RNA virus discovery from metatranscriptomic data"
   description: |
     TAPIR (Transcriptome Assembly Pipeline for Identification of RNA viruses)
-    discovers and annotates RNA viruses from paired-end metatranscriptomic
-    Illumina reads. It integrates quality control, host decontamination,
-    triple-strategy de novo assembly (rnaSPAdes, SPAdes --rnaviral, MEGAHIT),
-    dereplication, contig extension, cross-sample consolidation, and
-    taxonomic annotation via ViralQuest.
+    discovers and annotates RNA viruses from metatranscriptomic data. The
+    default mode takes paired-end long-RNA Illumina reads through quality
+    control, host decontamination, triple-strategy de novo assembly
+    (rnaSPAdes, SPAdes --rnaviral, MEGAHIT), dereplication and cross-sample
+    consolidation. The sRNA mode (--mode srna) takes single-end small-RNA
+    libraries through adapter trimming, host removal, size selection, four
+    assemblies (VelvetOptimiser, velvet, SPAdes) and an MMseqs2 merge.
+    Both modes finish with taxonomic annotation by ViralQuest 3, which is
+    installed separately.
   doc_url: https://github.com/LymF/TAPIR#readme
   dev_url: https://github.com/LymF/TAPIR
 

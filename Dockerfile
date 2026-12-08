@@ -2,7 +2,7 @@ FROM condaforge/miniforge3:latest
 
 LABEL maintainer="Lucas Melo <lucasmelobiomed@gmail.com>"
 LABEL description="TAPIR - Transcriptome Assembly Pipeline for Identification of RNA viruses"
-LABEL version="1.2.0"
+LABEL version="2.0.0"
 
 # Install build tools needed to compile Python C extensions (e.g. orfipy)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -14,11 +14,14 @@ RUN mamba install -y -c conda-forge -c bioconda \
     python=3.11 \
     fastp \
     bowtie2 \
+    bowtie \
     samtools \
+    seqkit \
+    velvet \
+    perl-velvetoptimiser \
     spades \
     megahit \
     mmseqs2 \
-    coverm \
     && mamba clean -afy
 
 # Install Python dependencies and TAPIR via pip
