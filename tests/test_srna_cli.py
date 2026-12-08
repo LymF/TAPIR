@@ -438,15 +438,57 @@ def test_stale_staging_links_are_removed(monkeypatch, tmp_path):
 
 
 def test_resumed_checkpointed_samples_count_as_successful(monkeypatch, tmp_path):
+    real_vq = tapir.step_viralquest
     calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "B"])
+    monkeypatch.setattr(tapir, "step_viralquest", real_vq)
+    run_calls = []
+    monkeypatch.setattr(tapir, "_run", lambda cmd, **kw: run_calls.append(cmd))
     vq_root = tmp_path / "out" / "final_results" / "viralquest"
     for s in ("A", "B"):
         d = vq_root / s
         d.mkdir(parents=True)
         (d / ".done_viralquest").write_text("")
         (d / f"{s}_contigs_viralquest.json").write_text("{}")
-    # step_viralquest returns immediately on the checkpoint (writes nothing)
-    monkeypatch.setattr(tapir, "step_viralquest",
-                        lambda c, od, t, o, v: od / "x.fa")
     tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert run_calls == []
     assert [n for n, _, _ in staged[0]] == ["A", "B"]
+
+
+def _stage_dir(tmp_path):
+    return tmp_path / "out" / "final_results" / "viralquest_report_input"
+
+
+def test_real_stale_symlink_not_in_report_input(monkeypatch, tmp_path):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "C"])
+    stage = _stage_dir(tmp_path)
+    stage.mkdir(parents=True)
+    (stage / "GHOST").symlink_to(tmp_path)  # sample that did not succeed
+    tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert [n for n, _, _ in staged[0]] == ["A", "C"]
+
+
+def test_real_files_in_staging_dir_moved_to_bak(monkeypatch, tmp_path, logs):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "C"])
+    stage = _stage_dir(tmp_path)
+    (stage / "A").mkdir(parents=True)
+    (stage / "junk.txt").write_text("keep me")
+    tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert [(n, link) for n, link, _ in staged[0]] == [("A", True), ("C", True)]
+    bak = stage.with_name(stage.name + ".bak")
+    assert (bak / "junk.txt").read_text() == "keep me"
+    assert (bak / "A").is_dir()
+    assert any(l.startswith("WARNING") and str(bak) in l for l in logs)
+
+
+def test_second_bak_gets_numeric_suffix(monkeypatch, tmp_path):
+    calls, staged = _stage_setup(monkeypatch, tmp_path, ["A", "C"])
+    stage = _stage_dir(tmp_path)
+    bak = stage.with_name(stage.name + ".bak")
+    bak.mkdir(parents=True)
+    (bak / "old.txt").write_text("first")
+    stage.mkdir()
+    (stage / "junk.txt").write_text("second")
+    tapir.run_srna(_args(tmp_path, tmp_path / "in"))
+    assert (bak / "old.txt").read_text() == "first"
+    assert (stage.with_name(stage.name + ".bak2") / "junk.txt").read_text() == "second"
+    assert [n for n, _, _ in staged[0]] == ["A", "C"]

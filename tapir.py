@@ -2465,6 +2465,15 @@ def run_srna(args: argparse.Namespace) -> None:
         for old in stage.iterdir():
             if old.is_symlink():
                 old.unlink()
+        if any(stage.iterdir()):  # real files: never delete, move the dir aside
+            bak = stage.with_name(stage.name + ".bak")
+            n = 1
+            while bak.exists() or bak.is_symlink():
+                n += 1
+                bak = stage.with_name(f"{stage.name}.bak{n}")
+            stage.rename(bak)
+            log.warning(f"  {stage.name} held non-symlink entries; moved to {bak}")
+            stage.mkdir()
         for s in good:
             (stage / s).symlink_to((vq_root / s).resolve())
         step_viralquest_report(
