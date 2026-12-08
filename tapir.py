@@ -1246,6 +1246,160 @@ def step_cross_sample_consolidation(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# sRNA MODE
+# ══════════════════════════════════════════════════════════════════════════════
+
+def fasta_is_empty(path: Path) -> bool:
+    """Return True if ``path`` is missing, zero-byte, or has no FASTA records."""
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            return True
+        with open(path) as fh:
+            for line in fh:
+                if line.strip() and not line.startswith(">"):
+                    return False
+    except OSError:
+        return True
+    return True
+
+
+def build_fastp_srna_cmd(
+    reads: Path,
+    out_fq: Path,
+    report_prefix: Path,
+    threads: int,
+    adapter: str | None,
+    min_len: int,
+    max_len: int,
+) -> list[str]:
+    """Build the single-end fastp command for sRNA reads.
+
+    ``adapter=None`` omits the adapter flag (fastp auto-detection is
+    unreliable for sRNA libraries; the caller decides).
+    """
+    cmd: list[str] = [
+        "fastp",
+        "-i", str(reads),
+        "-o", str(out_fq),
+        "--json", f"{report_prefix}_fastp.json",
+        "--html", f"{report_prefix}_fastp.html",
+        "-w", str(min(threads, 16)),
+        "--length_required", str(min_len),
+        "--length_limit", str(max_len),
+    ]
+    if adapter is not None:
+        cmd += ["--adapter_sequence", adapter]
+    return cmd
+
+
+def step_fastp_srna(
+    reads: Path,
+    out_dir: Path,
+    threads: int,
+    sample: str,
+    adapter: str | None,
+    min_len: int,
+    max_len: int,
+) -> Path:
+    """Trim adapters / filter by length with fastp, then convert to FASTA.
+
+    Returns ``out_dir/<sample>.clean.fa``. Checkpoint: ``.done_fastp``.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / ".done_fastp"
+    clean_fa = out_dir / f"{sample}.clean.fa"
+    if _checkpoint_exists(done):
+        return clean_fa
+
+    clean_fq = out_dir / f"{sample}.clean.fq"
+    _run(
+        build_fastp_srna_cmd(reads, clean_fq, out_dir / sample, threads,
+                             adapter, min_len, max_len),
+        step="fastp (sRNA)",
+    )
+    _run(["seqkit", "fq2fa", clean_fq, "-o", clean_fa], step="seqkit fq2fa")
+    log.info(f"  fastp (sRNA): {_count_sequences(clean_fa):,} reads retained")
+    _mark_done(done)
+    return clean_fa
+
+
+def build_bowtie_index(genome: Path, out_dir: Path, threads: int) -> Path:
+    """Build (or reuse) a bowtie v1 index; returns the index prefix."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    idx = out_dir / f"{genome.stem}_idx"
+    if Path(f"{idx}.1.ebwt").exists():
+        log.info(_c(YELLOW, f">>  bowtie index found - skipping: {idx.name}"))
+        return idx
+    _run(["bowtie-build", "--threads", threads, genome, idx],
+         step="bowtie-build")
+    return idx
+
+
+def step_remove_reference_srna(
+    reads_fa: Path,
+    index: Path,
+    out_dir: Path,
+    threads: int,
+    sample: str,
+    label: str,
+) -> Path:
+    """Remove reads matching a reference (host/bacteria) with bowtie v1.
+
+    Keeps reads that fail to align (``--un``). Returns
+    ``out_dir/<sample>.no<label>.fa``. Checkpoint: ``.done_<label>``.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / f".done_{label}"
+    out_fa = out_dir / f"{sample}.no{label}.fa"
+    if _checkpoint_exists(done):
+        return out_fa
+
+    n_before = _count_sequences(reads_fa)
+    _run(
+        f"bowtie -f -v 1 -k 1 -p {threads} --un {out_fa} {index} {reads_fa} "
+        f"> /dev/null",
+        step=f"bowtie ({label} removal)",
+        shell=True,
+    )
+    n_after = _count_sequences(out_fa) if out_fa.exists() else 0
+    log.info(f"  {label} removal: {n_before:,} -> {n_after:,} reads")
+    _mark_done(done)
+    return out_fa
+
+
+def step_size_select(
+    reads_fa: Path,
+    out_dir: Path,
+    sample: str,
+    general: tuple[int, int],
+    sirna: tuple[int, int],
+    threads: int,
+) -> tuple[Path, Path]:
+    """Select reads by length into a general and an siRNA FASTA.
+
+    Returns ``(general_fa, sirna_fa)``. Checkpoint: ``.done_size``.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / ".done_size"
+    gen_fa = out_dir / f"{sample}.general.fa"
+    sir_fa = out_dir / f"{sample}.sirna.fa"
+    if _checkpoint_exists(done):
+        return gen_fa, sir_fa
+
+    for (lo, hi), out_fa, name in ((general, gen_fa, "general"),
+                                   (sirna, sir_fa, "siRNA")):
+        _run(
+            ["seqkit", "seq", "-m", lo, "-M", hi, "-j", threads,
+             reads_fa, "-o", out_fa],
+            step=f"seqkit seq ({name} {lo}-{hi} nt)",
+        )
+        log.info(f"  size select {name} {lo}-{hi} nt: "
+                 f"{_count_sequences(out_fa):,} reads")
+    _mark_done(done)
+    return gen_fa, sir_fa
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # ARGUMENT PARSER
 # ══════════════════════════════════════════════════════════════════════════════
 
